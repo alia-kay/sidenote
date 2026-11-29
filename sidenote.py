@@ -1168,11 +1168,15 @@ class Transcript:
                         self.recent.append(norm(speaker + sentence))
                         self.recent.append(norm(sentence))
                 return
+            replay = self._is_replay_view(blocks, now)
             used, after, latest = set(), 0, None
             for speaker, text in blocks:
                 turn = self._match_turn(speaker, text, now, used, after)
                 if turn is None:
                     if self._is_ghost(speaker, text, now):
+                        continue
+                    if replay and self._said_before(speaker, text, now):
+                        self.replay_skipped += 1
                         continue
                     turn = CaptionTurn(speaker, now)
                     self.turns.append(turn)
@@ -1255,12 +1259,26 @@ class Transcript:
         """An old caption block drawn again (Meet does this now and then): 4+ words
         that match, or sit inside, a turn of the same speaker that stopped
         changing at least TURN_REOPEN_SECONDS ago."""
+        sig = self._ghost_sig(speaker, text, now)
+        if sig is None:
+            return False
+        if sig not in self._ghosts and len(self._ghosts) < 5000:
+            self._ghosts.add(sig)
+        self.replay_skipped += 1
+        if not self._ghost_logged:
+            self._ghost_logged = True
+            log.info("Captions showed earlier lines again: skipping them")
+        return True
+
+    def _ghost_sig(self, speaker, text, now):
+        """(speaker, words) if the block is an old block drawn again, else None.
+        Changes nothing."""
         words = [w for w in (_wn(x) for x in text.split(" ")) if w]
         if len(words) < GHOST_MIN_WORDS:
-            return False
+            return None
         sig = (speaker, tuple(words))
         if sig in self._ghosts:
-            return True
+            return sig
         joined = f" {' '.join(words)} "
         for t in reversed(self.turns):
             if t.speaker != speaker or now - t.changed < TURN_REOPEN_SECONDS or not t.toks:
@@ -1269,14 +1287,34 @@ class Transcript:
             if joined in f" {' '.join(old)} " or (
                     0.6 <= len(words) / max(1, len(old)) <= 1.7 and difflib.SequenceMatcher(
                         None, old, words, autojunk=False).ratio() >= GHOST_SIMILARITY):
-                if len(self._ghosts) < 5000:
-                    self._ghosts.add(sig)
-                self.replay_skipped += 1
-                if not self._ghost_logged:
-                    self._ghost_logged = True
-                    log.info("Captions showed earlier lines again: skipping them")
+                return sig
+        return None
+
+    def _is_replay_view(self, blocks, now):
+        """True when this view of the captions redraws old blocks (one of 4+ words
+        is recognised as a ghost). Meet does this after a rejoin or a reflow, and
+        then redraws its short blocks ('Okay.') too. Changes nothing."""
+        used, after = set(), 0
+        for speaker, text in blocks:
+            turn = self._match_turn(speaker, text, now, used, after)
+            if turn is not None:
+                used.add(turn.n)
+                after = max(after, turn.n)
+            elif self._ghost_sig(speaker, text, now) is not None:
                 return True
+            else:
+                after = CaptionTurn._count + 1      # a new turn would come after all
         return False
+
+    def _said_before(self, speaker, text, now):
+        """A short block with exactly the words of an earlier finished turn of the
+        same speaker. Only skipped inside a replayed view: on its own, a second
+        'Okay.' minutes later is a real line."""
+        words = [w for w in (_wn(x) for x in text.split(" ")) if w]
+        if not words or len(words) >= GHOST_MIN_WORDS:
+            return False
+        return any(t.speaker == speaker and now - t.changed >= TURN_REOPEN_SECONDS
+                   and [w for w in t.norm() if w] == words for t in reversed(self.turns))
 
     def _settle_turns(self, now, seen, force=False):
         """Save what has stopped changing; finish turns gone from the screen."""
@@ -2871,7 +2909,7 @@ class MeetCallWatcher:
         ui_queue.put(("toast", f"{app} call found: meeting started, turning on captions"))
 
 
-SIDENOTE_VERSION = "2026-11-22 v21"
+SIDENOTE_VERSION = "2026-12-02 v22"
 auto_cc_status = {"text": ""}     # shown by get_status, for troubleshooting
 
 
