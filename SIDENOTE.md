@@ -1,6 +1,6 @@
 # Sidenote
 
-Version: 2026-11-17 v16
+Version: 2026-12-02 v23
 
 ## Objective
 
@@ -41,6 +41,26 @@ How it works: Sidenote is a local MCP server for the Claude desktop app, on Wind
 - Autosuggestion above the text bar: "✦ What did I miss? (last 3 min)". Clicking it works as if you typed it, and it hides while you type.
 - Status footer showing whether Claude is listening, which caption source is active, and how long the meeting has been running.
 - ⋯ menu: Meeting info, Hide/Show Live Captions, Open meetings folder, New meeting.
+
+## Notes (v23)
+
+- On the meeting screen, two views sit above the conversation: Ask Claude and Notes. Click one, or press Ctrl+Tab to switch (the focus goes to the text box of that view). Notes shows a dot when this meeting has notes.
+- Notes are saved as you type (0.7 s after you stop, and when you switch views, tabs or close the window). A note taken during a meeting belongs to that meeting. Ctrl+T adds the time ([16:42]).
+- Notes can also be written on their own: ＋ Note on the Past meetings tab. A past meeting without notes has "＋ Add a note".
+- Fix with Claude: Claude corrects spelling, grammar, punctuation and names (meeting participants and the vocabulary help) without adding, dropping or reordering anything. While it works, the note is read-only (with a cancel link). Then both versions show side by side (one above the other in a narrow window): your words that changed are struck in red, Claude's in green. Claude's side can still be edited. "Apply Claude's version" or "Keep mine"; after applying, "Undo correction" brings your version back.
+- Claude sees the notes: questions during a recording include the notes so far, the recap uses them (get_full_transcript), and get_meeting, list_notes and get_note read them from any chat.
+- Files: one Documents/Sidenote/Notes/<id>.note.json per note (id, title, text, created, updated, meeting_id, meeting_title, Claude's pending correction, the text before the last correction). A meeting with notes is saved even if nothing was captured.
+
+## Deleting
+
+- A meeting: "Delete…" next to its date. A note: "Delete…" in its header. A choice appears at the top: Delete recording, Delete note(s), Delete both (when both exist), Cancel.
+- Deleted files are moved to Documents/Sidenote/Deleted, never erased. A recording deleted alone keeps its notes, shown as notes of a deleted meeting. The meeting being recorded can't lose its recording until it ends.
+
+## Upcoming meetings (v23)
+
+- The ＋ tab lists today's and tomorrow's meetings under Start meeting: time, title, "in 5 min", people. A meeting with a call link has a Join button (orange from 10 minutes before): it opens the call (Google Meet, Teams or Zoom link) in the browser and starts recording with the event's title and participants.
+- A Meet call that opens by itself (from Calendar, say) is matched to its event by the Meet code, so the meeting gets the event's title and people too.
+- Sidenote can't read the calendar itself: Claude does, with the calendar tool of the chat that opened Sidenote (Google Calendar, Outlook). When Sidenote isn't recording, wait_for_question returns a CALENDAR task at the start and every 30 minutes; Claude passes the events to set_upcoming_meetings. ↻ asks again. Without a calendar tool, the list says so and Sidenote asks again in the next chat that opens it. The last list is kept in Documents/Sidenote/.upcoming.json.
 
 ## Asking Claude
 
@@ -93,6 +113,7 @@ How it works: Sidenote is a local MCP server for the Claude desktop app, on Wind
 ## Window: two tabs
 
 - Two icon tabs are always at the top: + (New meeting) and a clock (Past meetings). "open Sidenote" opens on +, where the user clicks Start meeting; captions are read only while recording, and recording goes on while the user looks at past meetings (+ shows a dot).
+- Past meetings and notes (v23): All · Meetings · Notes above the list. All shows meetings and standalone notes (✎); a meeting with notes says "✎ notes". Notes lists every note, each saying which meeting it came from. A note opens in the center with its title, its meeting (click to open it) and the editor; the meeting view shows its notes under "Your notes". The ask box asks about the selected note too.
 - Past meetings: a list by day on the left (All meetings on top) and the selected meeting in the center: summary, action items with checkboxes, decisions, open questions, transcript folded. "All meetings" shows every open action item and recent decisions. A rounded ask box asks Claude about the selected meeting or all meetings. The window widens for the list and narrows back on +.
 - Browsing and ticking work without Claude; when Claude isn't connected the window says so plainly with a one-click copy of "open Sidenote".
 - Claude answers past-meeting questions with list_meetings, find_items, get_meeting and search_transcripts, always naming the source meeting and date. It closes action items only on the user's explicit request (stored as closed by Claude, with the request as evidence, undoable).
@@ -101,7 +122,7 @@ How it works: Sidenote is a local MCP server for the Claude desktop app, on Wind
 
 ## Tools Claude can use (MCP)
 
-open_sidenote, close_sidenote, wait_for_question, show_suggestion, update_meeting_info, add_agenda_items, add_participants, add_action_item, add_questions_to_ask, mark_done, set_context_sources, add_context_item, save_recap, get_recent_transcript, get_full_transcript, get_meeting_context, start_new_meeting, get_status (shows the source, line count, auto-captions activity and version), list_meetings, get_meeting, find_items, search_transcripts, update_item, save_clean_transcript, add_vocabulary, debug_meet_tree, debug_call_window, debug_live_captions_tree.
+open_sidenote, close_sidenote, wait_for_question, show_suggestion, update_meeting_info, add_agenda_items, add_participants, add_action_item, add_questions_to_ask, mark_done, set_context_sources, add_context_item, save_recap, get_recent_transcript, get_full_transcript, get_meeting_context, start_new_meeting, get_status (shows the source, line count, auto-captions activity and version), list_meetings, get_meeting, find_items, search_transcripts, update_item, save_clean_transcript, add_vocabulary, list_notes, get_note, save_note_correction, set_upcoming_meetings, debug_meet_tree, debug_call_window, debug_live_captions_tree.
 
 ## Technical notes
 

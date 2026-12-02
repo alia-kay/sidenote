@@ -54,7 +54,11 @@
     {"name": "find_items", "description": "Search action items, decisions and questions across meetings."},
     {"name": "search_transcripts", "description": "Search what was said in saved meetings (snippets)."},
     {"name": "update_item", "description": "Change the status of a saved item (only when the user asks)."},
-    {"name": "get_status", "description": "Show Sidenote's version, caption connection and where the meeting file is saved."}
+    {"name": "get_status", "description": "Show Sidenote's version, caption connection and where the meeting file is saved."},
+    {"name": "list_notes", "description": "List the user's notes (taken during meetings or on their own)."},
+    {"name": "get_note", "description": "Read one of the user's notes."},
+    {"name": "save_note_correction", "description": "Save Claude's corrected version of a note, for the user to compare and approve."},
+    {"name": "set_upcoming_meetings", "description": "Show the user's next meetings (from their calendar) on Sidenote's Home screen."}
   ],
   "compatibility": {
     "platforms": [

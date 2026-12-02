@@ -682,6 +682,8 @@ class Transcript:
         self.item_status = {}             # open question id -> status (answered/open)
         self.file_path = None             # chosen on first save
         self.dirty = False
+        self.has_notes = False            # the user took notes in this meeting
+        self.deleted = False              # the user deleted this meeting: never save it again
 
     def new_meeting(self, title=""):
         self.save_now()                   # make sure the previous file is complete
@@ -1523,7 +1525,10 @@ class Transcript:
 
     def save_now(self):
         with self.lock:
-            has_content = self.entries or any(
+            if self.deleted:
+                self.dirty = False
+                return
+            has_content = self.entries or self.has_notes or any(
                 self.context[k] for k in ("title", "subject", "goals",
                                           "participants", "agenda", "recap"))
             # (the role alone carries over from the profile: not content, or every
@@ -2049,6 +2054,252 @@ def find_meeting(meeting_id):
         if e["id"] == meeting_id:
             return e
     return None
+
+
+# ---- notes ----------------------------------------------------------------------------
+# One file per note in Documents/Sidenote/Notes. A note taken during a meeting
+# carries that meeting's id (meeting_id); a note made on its own has none.
+NOTES_DIR = os.path.join(SAVE_DIR, "Notes")
+NOTE_EXT = ".note.json"
+NOTE_SCHEMA = 1
+DELETED_DIR = os.path.join(SAVE_DIR, "Deleted")    # deleting moves files here
+NOTE_ID = re.compile(r"^n[0-9A-Za-z\-]{1,60}$")
+_notes_cache = {}            # path -> (mtime, size, note)
+
+
+def new_note_id(now=None):
+    now = now or datetime.datetime.now()
+    return f"n{now:%Y%m%d-%H%M%S}-{os.urandom(2).hex()}"
+
+
+def _note_path(note_id):
+    note_id = str(note_id or "").strip()
+    if not NOTE_ID.match(note_id):                  # never a path from outside
+        return None
+    return os.path.join(NOTES_DIR, note_id + NOTE_EXT)
+
+
+def migrate_note(data):
+    defaults = {"id": "", "title": "", "text": "", "created": "", "updated": "",
+                "meeting_id": "", "meeting_title": "", "meeting_date": "",
+                "meeting_deleted": False, "ai_text": "", "ai_at": "", "previous_text": ""}
+    for key, value in defaults.items():
+        if data.get(key) is None:
+            data[key] = value
+    data["schema_version"] = NOTE_SCHEMA
+    return data
+
+
+def notes_all():
+    """Every note, newest first (by the time it was started)."""
+    import glob, json
+    with _history_lock:
+        notes = []
+        for path in glob.glob(os.path.join(NOTES_DIR, "*" + NOTE_EXT)):
+            try:
+                st = os.stat(path)
+                hit = _notes_cache.get(path)
+                if hit and hit[0] == st.st_mtime and hit[1] == st.st_size:
+                    notes.append(dict(hit[2]))
+                    continue
+                with open(path, encoding="utf-8") as f:
+                    n = migrate_note(json.load(f))
+                _notes_cache[path] = (st.st_mtime, st.st_size, n)
+                notes.append(dict(n))
+            except Exception as e:
+                log.info("Skipped unreadable note %s: %s", os.path.basename(path), e)
+        notes.sort(key=lambda n: n["created"], reverse=True)
+        return notes
+
+
+def read_note(note_id):
+    path = _note_path(note_id)
+    if not path or not os.path.exists(path):
+        return None
+    import json
+    try:
+        with open(path, encoding="utf-8") as f:
+            return migrate_note(json.load(f))
+    except Exception as e:
+        log.info("Could not read note %s: %s", note_id, e)
+        return None
+
+
+def save_note(note, touch=True):
+    """Write a note. touch: the user changed it (updated time)."""
+    path = _note_path(note.get("id"))
+    if not path:
+        raise ValueError("bad note id")
+    if touch or not note.get("updated"):
+        note["updated"] = datetime.datetime.now().isoformat(timespec="seconds")
+    with _history_lock:
+        os.makedirs(NOTES_DIR, exist_ok=True)
+        _write_json(path, migrate_note(dict(note)))
+    try:
+        if note["meeting_id"] and note["meeting_id"] == transcript.meeting_id \
+                and note["text"].strip() and not transcript.has_notes:
+            transcript.has_notes = True          # the meeting is worth saving now
+            transcript.dirty = True
+    except NameError:
+        pass
+    return note
+
+
+def create_note(text="", meeting_id="", meeting_title="", meeting_date="", title=""):
+    now = datetime.datetime.now()
+    note = migrate_note({"id": new_note_id(now), "title": title, "text": text,
+                         "created": now.isoformat(timespec="seconds"),
+                         "meeting_id": meeting_id, "meeting_title": meeting_title,
+                         "meeting_date": meeting_date})
+    return save_note(note)
+
+
+def notes_for_meeting(meeting_id, notes=None):
+    if not meeting_id:
+        return []
+    return [n for n in (notes if notes is not None else notes_all())
+            if n["meeting_id"] == meeting_id and not n["meeting_deleted"]]
+
+
+def note_has_text(n):
+    return bool((n.get("text") or "").strip() or (n.get("title") or "").strip())
+
+
+def note_title(n, meeting_title=""):
+    """What a note is called in lists: its own title, else its first line, else
+    'Notes · <meeting>'."""
+    if (n.get("title") or "").strip():
+        return n["title"].strip()
+    first = next((l.strip(" \t-*•#") for l in (n.get("text") or "").splitlines()
+                  if l.strip(" \t-*•#")), "")
+    if first:
+        return first if len(first) <= 60 else first[:59] + "…"
+    m = meeting_title or n.get("meeting_title") or ""
+    return f"Notes · {m}" if m else "Untitled note"
+
+
+def _to_deleted(path):
+    """Move a file into Documents/Sidenote/Deleted (never really deletes)."""
+    if not path or not os.path.exists(path):
+        return False
+    os.makedirs(DELETED_DIR, exist_ok=True)
+    base = os.path.basename(path)
+    target = os.path.join(DELETED_DIR, base)
+    n = 2
+    while os.path.exists(target):
+        stem, dot, ext = base.partition(".")
+        target = os.path.join(DELETED_DIR, f"{stem} ({n}){dot}{ext}")
+        n += 1
+    os.replace(path, target)
+    return True
+
+
+def delete_note(note_id):
+    path = _note_path(note_id)
+    with _history_lock:
+        _notes_cache.pop(path, None)
+        return _to_deleted(path)
+
+
+def meeting_is_live(meeting_id):
+    try:
+        return (meeting_id == transcript.meeting_id and live.mode == "record"
+                and not transcript.ended_at)
+    except NameError:
+        return False
+
+
+def delete_meeting(meeting_id):
+    """Move a meeting's files to Deleted. Its notes stay (as notes of a deleted
+    meeting) unless they are deleted too. Returns '' or why it couldn't."""
+    if meeting_is_live(meeting_id):
+        return "This meeting is still recording: end it first."
+    e = find_meeting(meeting_id)
+    if e is None:
+        return "Meeting not found."
+    with _history_lock:
+        if meeting_id == transcript.meeting_id:
+            transcript.deleted = True                # the writer must not bring it back
+        json_file = e["path"]
+        txt = json_file[:-len(MEETING_EXT)] + ".txt"
+        _to_deleted(json_file)
+        _to_deleted(txt)
+        raw = os.path.join(raw_capture_folder(), f"{meeting_id}.jsonl")
+        _to_deleted(raw)
+    for n in notes_for_meeting(meeting_id):
+        n["meeting_deleted"] = True
+        if e["title"]:
+            n["meeting_title"] = e["title"]
+        n["meeting_date"] = n["meeting_date"] or e["date"]
+        save_note(n, touch=False)
+    return ""
+
+
+# ---- upcoming meetings (from the user's calendar, through Claude) ----------------------
+UPCOMING_FILE = os.path.join(SAVE_DIR, ".upcoming.json")
+UPCOMING_REFRESH_SECONDS = 30 * 60
+upcoming = {"events": [], "fetched_at": 0.0, "available": None, "asked_at": 0.0}
+
+
+def _parse_when(value):
+    """ISO 8601 (with or without offset) -> local naive datetime, or None."""
+    value = str(value or "").strip()
+    if not value:
+        return None
+    try:
+        d = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if d.tzinfo is not None:
+        d = d.astimezone().replace(tzinfo=None)
+    return d
+
+
+def load_upcoming():
+    import json
+    try:
+        with open(UPCOMING_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        upcoming["events"] = list(data.get("events") or [])
+        upcoming["fetched_at"] = float(data.get("fetched_at") or 0)
+    except Exception:
+        pass
+
+
+def upcoming_events(now=None, days=2):
+    """Events that haven't ended, from now until the end of tomorrow, by start time."""
+    now = now or datetime.datetime.now()
+    last = datetime.datetime.combine(now.date() + datetime.timedelta(days=days - 1),
+                                     datetime.time(23, 59, 59))
+    out = []
+    for ev in upcoming["events"]:
+        start, end = _parse_when(ev.get("start")), _parse_when(ev.get("end"))
+        if start is None:
+            continue
+        end = end or start + datetime.timedelta(minutes=30)
+        if end <= now or start > last:
+            continue
+        out.append(dict(ev, _start=start, _end=end))
+    out.sort(key=lambda e: e["_start"])
+    return out
+
+
+def event_for_meet_code(code):
+    if not code:
+        return None
+    for ev in upcoming_events(days=2):
+        if ev.get("meet_code") == code:
+            return ev
+    return None
+
+
+def event_info(ev):
+    """Meeting info from a calendar event, for start_recording."""
+    info = {"title": (ev.get("title") or "").strip()}
+    people = [p for p in (ev.get("attendees") or []) if p]
+    if people:
+        info["participants"] = ", ".join(people)
+    return {k: v for k, v in info.items() if v}
 
 
 profile = Profile()
@@ -2905,11 +3156,12 @@ class MeetCallWatcher:
         app = "Microsoft Teams" if key.startswith("teams:") else "Google Meet"
         log.info("%s call %s found: starting a meeting", app, key)
         live.last_activity = now
-        ui_queue.put(("record", {}))
+        ev = event_for_meet_code(key)        # in the calendar: its title and people
+        ui_queue.put(("record", event_info(ev) if ev else {}))
         ui_queue.put(("toast", f"{app} call found: meeting started, turning on captions"))
 
 
-SIDENOTE_VERSION = "2026-12-02 v22"
+SIDENOTE_VERSION = "2026-12-02 v23"
 auto_cc_status = {"text": ""}     # shown by get_status, for troubleshooting
 
 
@@ -5197,6 +5449,15 @@ mcp = FastMCP(
         "suggest closing items during a meeting, and if the user's request could match more "
         "than one open item, ask which one first. When you close one, pass the user's "
         "request as evidence.\n\n"
+        "NOTES: the user can take their own notes in Sidenote, during a meeting (attached to "
+        "it) or on their own. list_notes and get_note read them; get_meeting includes a "
+        "meeting's notes, and questions asked during a recording include the notes taken so "
+        "far. Use them as the user's own view of what mattered (e.g. in the recap). Never "
+        "change a note: when wait_for_question returns NOTE FIX, save your corrected version "
+        "with save_note_correction and the user decides whether to apply it.\n\n"
+        "CALENDAR: when wait_for_question returns CALENDAR, read the user's next meetings "
+        "with your calendar tool (if you have one) and pass them to set_upcoming_meetings; "
+        "never create or change calendar events for this.\n\n"
         "MEETING INFO: the meeting title, agenda, the user's role, goals and participants "
         "are sent to you with every question. Always use them: tie your answers to the "
         "agenda, the user's role and goals. When a message from the user contains new "
@@ -5345,6 +5606,9 @@ def core_open_sidenote(new_meeting=False, title="", agenda="", role="", goals=""
     info = {k: v for k, v in (("title", title), ("agenda", agenda), ("role", role),
                               ("goals", goals), ("participants", participants)) if v}
     live.last_activity = time.time()
+    if upcoming["available"] is False:       # this chat may have a calendar connected
+        upcoming["available"] = None
+    upcoming["asked_at"] = 0.0
     if window_open.is_set():
         ui_queue.put(("show", None))          # minimized, hidden or behind: bring it back
         recording = live.mode == "record" and not transcript.ended_at
@@ -5518,9 +5782,15 @@ HISTORY_IDLE_TEXT = ("IDLE: no questions for 15 minutes while Sidenote wasn't re
 
 def _history_question(q):
     meeting_id = q.get("meeting_id") or ""
+    note = read_note(q["note_id"]) if q.get("note_id") else None
+    if note is not None:
+        meeting_id = note["meeting_id"]
     e = find_meeting(meeting_id) if meeting_id else None
     scope = (f"the meeting \u201c{e['title']}\u201d ({_day_label(e)}, id {e['id']})" if e
              else "all past meetings")
+    if note is not None:
+        scope = f"the user's note \u201c{note_title(note)}\u201d (id {note['id']})" + (
+            f", taken during {scope}" if e else "")
     text = (f"HISTORY QUESTION (asked on Sidenote's Past meetings tab, about {scope}): "
             f"{q.get('text', '')}\n\n"
             "Answer from the saved meetings with the history tools. Start cheap: "
@@ -5532,8 +5802,11 @@ def _history_question(q):
             "with their words as evidence); if more than one item could match, ask which one "
             "first. Send the answer with show_suggestion (it appears in the Past meetings tab), then "
             "call wait_for_question again.")
+    if note is not None:
+        text += "\n\n--- SELECTED NOTE ---\n" + core_get_note(note["id"])
     if e:
-        text += "\n\n--- SELECTED MEETING ---\n" + core_get_meeting(e["id"])
+        text += "\n\n--- " + ("ITS MEETING" if note is not None else "SELECTED MEETING") + \
+            " ---\n" + core_get_meeting(e["id"])
     return text
 
 
@@ -5555,7 +5828,7 @@ def core_wait_for_question(timeout_seconds=WAIT_DEFAULT_SECONDS):
                 "that typing 'open Sidenote' starts the next meeting.")
     live.released = False
     if live.mode != "record" and question_queue.empty():
-        task = _recap_task()
+        task = _recap_task() or _calendar_task()
         if task:
             live.last_seen = time.time()
             return task
@@ -5586,6 +5859,13 @@ def core_wait_for_question(timeout_seconds=WAIT_DEFAULT_SECONDS):
                 return _end_instructions("END")
             live.quiet_rounds = 0
             live.last_activity = time.time()
+            if isinstance(question, dict) and question.get("scope") == "note_fix":
+                return _note_fix_task(question)      # 'Fix with Claude' on a note
+            if isinstance(question, dict) and question.get("scope") == "calendar":
+                task = _calendar_task(force=True)    # the user asked for a refresh
+                if task:
+                    return task
+                continue
             if isinstance(question, dict):           # asked on the History screen
                 live.answer_target = "history"
                 return _history_question(question)
@@ -5614,7 +5894,7 @@ def core_wait_for_question(timeout_seconds=WAIT_DEFAULT_SECONDS):
                 "and add one line offering to check past meetings.\n\n"
                 f"--- MEETING INFO (use it in your answer) ---\n{transcript.context_text()}\n\n"
                 f"--- TRANSCRIPT, LAST 5 MIN ---\n{transcript.since(5) or '(nothing captured)'}"
-                + context_guidance()
+                + live_notes_block() + context_guidance()
             )
         if live.mode != "record":
             return "NO_QUESTION: nothing asked yet. Call wait_for_question again."
@@ -5632,7 +5912,7 @@ def core_get_recent_transcript(minutes=5):
 
 def core_get_full_transcript():
     return ("--- MEETING INFO ---\n" + transcript.context_text() + "\n\n--- FULL TRANSCRIPT ---\n"
-            + (transcript.full() or "(empty)"))
+            + (transcript.full() or "(empty)") + live_notes_block(limit=8000))
 
 
 def set_user_name(name, source):
@@ -5967,9 +6247,11 @@ def core_list_meetings(date_from="", date_to="", text="", limit=30):
         return "No saved meetings match." + (" (No meetings saved yet.)" if not history_index() else "")
     out = [f"{len(rows)} meeting(s), newest first. Next: get_meeting(meeting_id) for one "
            "meeting, or find_items to search action items/decisions/questions across all."]
+    noted = {n["meeting_id"] for n in notes_all() if note_has_text(n) and not n["meeting_deleted"]}
     for e in rows[:limit]:
         people = ", ".join(e["participants"][:4]) + (" ..." if len(e["participants"]) > 4 else "")
         extra = f" | {_open_actions(e)} open action item(s)" if _open_actions(e) else ""
+        extra += " | has the user's notes" if e["id"] in noted else ""
         out.append(f"- {e['id']} | {_day_label(e)} {e['start']} | {e['title']}"
                    f"{' | with ' + people if people else ''}{extra}"
                    f"{' | ' + e['summary_line'] if e['summary_line'] else ''}")
@@ -6019,6 +6301,9 @@ def core_get_meeting(meeting_id, include_transcript=False, cleaned=False):
         out.append("Questions the user saved to ask:\n" + "\n".join(
             f"- {q['id']} [{'asked' if q.get('asked') else 'not asked'}]: {q['text']}"
             for q in d["questions_to_ask"]))
+    notes = _notes_text(notes_for_meeting(d["id"]))
+    if notes:
+        out.append("The user's own notes from this meeting:\n" + notes)
     n = len(d["transcript"])
     clean = (d.get("transcript_clean") or "").strip()
     if cleaned and clean:
@@ -6261,6 +6546,184 @@ def core_get_status():
             f"Version: {SIDENOTE_VERSION}")
 
 
+# --- Notes and the calendar ---------------------------------------------------------
+def _notes_text(notes, limit=4000):
+    out = []
+    for n in notes:
+        body = (n["text"] or "").strip()
+        if not body:
+            continue
+        if len(body) > limit:
+            body = body[:limit] + "\n... (cut)"
+        out.append(f"[{n['id']}]" + (f" {n['title'].strip()}" if n["title"].strip() else "")
+                   + f"\n{body}")
+    return "\n\n".join(out)
+
+
+def live_notes_block(limit=1500):
+    """The user's own notes for the meeting being recorded, for Claude."""
+    try:
+        text = _notes_text(notes_for_meeting(transcript.meeting_id), limit=limit)
+    except Exception:
+        return ""
+    return f"\n\n--- THE USER'S OWN NOTES FOR THIS MEETING ---\n{text}" if text else ""
+
+
+def core_list_notes(text="", meeting_id="", limit=30):
+    meetings = {e["id"]: e for e in history_index()}
+    rows = []
+    for n in notes_all():
+        if meeting_id and n["meeting_id"] != meeting_id:
+            continue
+        if text and not _words_in(text, (note_title(n) + " " + n["text"]).lower()):
+            continue
+        if not note_has_text(n):
+            continue
+        m = meetings.get(n["meeting_id"])
+        where = (f"note of the meeting “{m['title']}” ({_day_label(m)}, id {m['id']})" if m
+                 else f"note of a deleted meeting “{n['meeting_title']}”" if n["meeting_id"]
+                 else "standalone note")
+        rows.append(f"- {n['id']} | {n['created'][:16].replace('T', ' ')} | {note_title(n)} | {where}")
+    if not rows:
+        return "No notes match." if text or meeting_id else "No notes saved yet."
+    return "\n".join([f"{len(rows)} note(s), newest first. get_note(note_id) reads one."]
+                     + rows[:limit] + ([f"... {len(rows) - limit} more."] if len(rows) > limit else []))
+
+
+def core_get_note(note_id):
+    n = read_note(note_id)
+    if n is None:
+        return f"No note with id {note_id}. Use list_notes to find ids."
+    m = find_meeting(n["meeting_id"]) if n["meeting_id"] else None
+    head = [f"NOTE {n['id']}: {note_title(n)}",
+            f"Started {n['created'].replace('T', ' ')[:16]}, last changed "
+            f"{n['updated'].replace('T', ' ')[:16]}"]
+    if m:
+        head.append(f"Taken during the meeting “{m['title']}” ({_day_label(m)}, id {m['id']}).")
+    elif n["meeting_id"]:
+        head.append(f"Taken during a meeting that was deleted (“{n['meeting_title']}”).")
+    else:
+        head.append("A standalone note (not tied to a meeting).")
+    return "\n".join(head) + "\n\n" + ((n["text"] or "").strip() or "(empty)")
+
+
+def core_save_note_correction(note_id, text):
+    """Claude's corrected version of a note. Shown next to the user's version;
+    nothing changes until the user applies it."""
+    n = read_note(note_id)
+    if n is None:
+        return f"No note with id {note_id}."
+    text = str(text or "").rstrip()
+    if not text.strip():
+        return "Not saved: the corrected text is empty."
+    n["ai_text"] = text
+    n["ai_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+    save_note(n, touch=False)
+    ui_queue.put(("note_fix", n["id"]))
+    return ("Saved. Sidenote shows the user both versions side by side; nothing is applied "
+            "until they approve. Don't call show_suggestion for this. Call wait_for_question again.")
+
+
+def _note_fix_task(q):
+    n = read_note(q.get("note_id"))
+    if n is None:
+        ui_queue.put(("note_fix_failed", q.get("note_id")))
+        return "NO_QUESTION: the note to correct was deleted. Call wait_for_question again."
+    m = find_meeting(n["meeting_id"]) if n["meeting_id"] else None
+    people = ", ".join(m["participants"]) if m else ""
+    if not people and n["meeting_id"] == transcript.meeting_id:
+        people = ", ".join(transcript.people())
+    extra = vocabulary_note()
+    return ("NOTE FIX (the user clicked 'Fix with Claude' on one of their notes): correct the "
+            "note below. Fix spelling, typos, grammar, punctuation and capitals, and spell names "
+            "and terms right (the names below help). Keep the user's language, meaning, order, "
+            "line breaks, bullets, shorthand and tone; don't add, drop, reorder or summarize "
+            "anything, and don't add headings or comments. Leave a word as it is if you aren't "
+            "sure what was meant. Then call save_note_correction(note_id=\""
+            f"{n['id']}\", text=<the whole corrected note>). Don't call show_suggestion and "
+            "don't write in the chat. Sidenote shows both versions to the user, who decides. "
+            "Then call wait_for_question again.\n\n"
+            + (f"--- PEOPLE IN THE MEETING ---\n{people}\n\n" if people else "")
+            + (f"--- NAMES AND TERMS ---\n{extra}\n\n" if extra else "")
+            + f"--- NOTE {n['id']} ---\n{n['text']}")
+
+
+def _events_from(events):
+    """Calendar events from Claude -> the fields Sidenote keeps."""
+    import json
+    if isinstance(events, str):
+        try:
+            events = json.loads(events) if events.strip() else []
+        except ValueError:
+            return None
+    out = []
+    for ev in events or []:
+        if not isinstance(ev, dict):
+            continue
+        start = _parse_when(ev.get("start"))
+        if start is None:
+            continue
+        url = str(ev.get("url") or ev.get("link") or ev.get("meet_link") or "").strip()
+        if url and not re.match(r"^https?://", url, re.I):
+            url = ""
+        people = ev.get("attendees") or ev.get("participants") or []
+        if isinstance(people, str):
+            people = parse_list(people)
+        out.append({"id": str(ev.get("id") or ""), "title": str(ev.get("title") or "Meeting")[:200],
+                    "start": str(ev.get("start")), "end": str(ev.get("end") or ""),
+                    "url": url, "meet_code": meet_code(url),
+                    "attendees": [str(p).strip() for p in people if str(p).strip()][:40]})
+    return out
+
+
+def core_set_upcoming_meetings(events=None, available=True):
+    import json
+    if not available:
+        upcoming["available"] = False
+        upcoming["fetched_at"] = time.time()
+        ui_queue.put(("upcoming", None))
+        return "Noted: no calendar in this conversation. Call wait_for_question again."
+    parsed = _events_from(events)
+    if parsed is None:
+        return "events must be a list of objects (title, start, end, url, attendees)."
+    upcoming.update(events=parsed, fetched_at=time.time(), available=True)
+    try:
+        os.makedirs(SAVE_DIR, exist_ok=True)
+        _write_json(UPCOMING_FILE, {"fetched_at": upcoming["fetched_at"], "events": parsed})
+    except OSError:
+        pass
+    ui_queue.put(("upcoming", None))
+    shown = len(upcoming_events())
+    return (f"Saved {len(parsed)} event(s); {shown} upcoming shown on Sidenote's Home screen. "
+            "Call wait_for_question again.")
+
+
+def _calendar_task(force=False):
+    """Ask Claude for the user's next meetings (Home screen), at most every 30 min."""
+    now = time.time()
+    if not force:
+        if upcoming["available"] is False or now - upcoming["asked_at"] < UPCOMING_REFRESH_SECONDS:
+            return None
+        if upcoming["available"] and now - upcoming["fetched_at"] < UPCOMING_REFRESH_SECONDS:
+            return None
+    upcoming["asked_at"] = now
+    local = datetime.datetime.now().astimezone()
+    end = datetime.datetime.combine(local.date() + datetime.timedelta(days=1),
+                                    datetime.time(23, 59)).astimezone()
+    return ("CALENDAR (no question from the user): Sidenote's Home screen lists the user's "
+            "upcoming meetings. If you have a calendar tool in this conversation (Google "
+            "Calendar, Outlook or Microsoft 365; check deferred tools too and load them with "
+            "tool search), list the user's events from "
+            f"{local.isoformat(timespec='minutes')} to {end.isoformat(timespec='minutes')} and "
+            "call set_upcoming_meetings once with all of them: title, start and end (ISO 8601 "
+            "with the UTC offset), url (the video call link: Google Meet hangoutLink or "
+            "conference entry point, or a Teams/Zoom join link; empty if none), attendees "
+            "(names, not emails, when names are known; leave the user out) and id. Skip "
+            "all-day events and events the user declined. If you have no calendar tool, call "
+            "set_upcoming_meetings(available=false). Don't write in the chat. Then call "
+            "wait_for_question again.")
+
+
 OPS = {
     "wait_for_question": core_wait_for_question,
     "get_recent_transcript": core_get_recent_transcript,
@@ -6290,6 +6753,10 @@ OPS = {
     "get_status": core_get_status,
     "open_sidenote": core_open_sidenote,
     "close_sidenote": core_close_sidenote,
+    "list_notes": core_list_notes,
+    "get_note": core_get_note,
+    "save_note_correction": core_save_note_correction,
+    "set_upcoming_meetings": core_set_upcoming_meetings,
 }
 
 
@@ -6690,6 +7157,37 @@ async def get_status() -> str:
     return await run("get_status")
 
 
+@mcp.tool()
+async def list_notes(text: str = "", meeting_id: str = "") -> str:
+    """The user's own notes saved in Sidenote (works when the window is closed):
+    id, date, title and whether each was taken during a meeting (with its id) or
+    is a standalone note. text: words to match; meeting_id: only that meeting's notes."""
+    return await run("list_notes", text=text, meeting_id=meeting_id)
+
+
+@mcp.tool()
+async def get_note(note_id: str) -> str:
+    """Read one of the user's notes in full (and which meeting it belongs to)."""
+    return await run("get_note", note_id=note_id)
+
+
+@mcp.tool()
+async def save_note_correction(note_id: str, text: str) -> str:
+    """Only after a NOTE FIX task from wait_for_question: save your corrected
+    version of the note (the whole text). Sidenote shows it next to the user's
+    version; nothing changes until the user applies it."""
+    return await run("save_note_correction", note_id=note_id, text=text)
+
+
+@mcp.tool()
+async def set_upcoming_meetings(events: list[dict] | None = None, available: bool = True) -> str:
+    """Only after a CALENDAR task from wait_for_question: the user's upcoming
+    meetings for Sidenote's Home screen. events: [{"title", "start", "end" (ISO 8601
+    with UTC offset), "url" (Google Meet / Teams / Zoom link, or ""), "attendees"
+    (list of names), "id"}]. available=false when you have no calendar tool."""
+    return await run("set_upcoming_meetings", events=events or [], available=available)
+
+
 # ---------------------------------------------------------------------------
 # Overlay (tkinter must run on the main thread)
 # ---------------------------------------------------------------------------
@@ -6950,6 +7448,440 @@ class InputPill(tk.Canvas):
             self.coords(self._win, px(18), (h - ih) // 2)
             self.itemconfigure(self._win, width=max(px(40), w - px(18) - px(48)))
 
+DEL_BG, DEL_FG = "#4a2727", "#f0ada3"     # your words Claude changed (struck through)
+INS_BG, INS_FG = "#1e3b2a", "#a3e2b6"     # Claude's new words
+
+
+def word_diff(a, b):
+    """[(op, a_part, b_part)] word by word (spaces kept), op as in difflib."""
+    ta = re.findall(r"\s+|\S+", a or "")
+    tb = re.findall(r"\s+|\S+", b or "")
+    sm = difflib.SequenceMatcher(None, ta, tb, autojunk=False)
+    return [(op, "".join(ta[i1:i2]), "".join(tb[j1:j2]))
+            for op, i1, i2, j1, j2 in sm.get_opcodes()]
+
+
+class NoteEditor:
+    """One note: the text (saved by itself while you type), 'Fix with Claude', and,
+    once Claude's correction is ready, both versions side by side with the changes
+    marked, to apply or dismiss. Used on the meeting screen and in Past meetings."""
+    SAVE_MS = 700
+
+    def __init__(self, parent, app, placeholder, show_title=False, on_saved=None,
+                 on_delete=None):
+        self.app = app
+        self.note_id, self.note = None, None
+        self.make_note = None           # makes the note when the first word is typed
+        self.on_saved, self.on_delete = on_saved, on_delete
+        self.placeholder = placeholder
+        self._save_job = self._diff_job = None
+        self._loading = self._ph = self._title_ph = False
+        self.pending_fix = False
+        self.comparing = False
+        self.frame = tk.Frame(parent, bg=BG)
+
+        self.title_entry = None
+        if show_title:
+            self.title_entry = tk.Entry(self.frame, bg=BG, fg=FG, insertbackground=FG,
+                                        relief="flat", font=(SERIF, fs(19)), borderwidth=0,
+                                        highlightthickness=0)
+            self.title_entry.pack(fill="x", pady=(0, px(6)))
+            self.title_entry.bind("<KeyRelease>", lambda e: self._changed())
+            self.title_entry.bind("<FocusIn>", self._title_focus_in)
+            self.title_entry.bind("<FocusOut>", lambda e: self._title_show_ph())
+            self.title_entry.bind("<Return>", lambda e: self.text.focus_set())
+
+        head = tk.Frame(self.frame, bg=BG)
+        head.pack(fill="x")
+        self.meta = tk.Label(head, text="", bg=BG, fg=FAINT, font=(FONT, fs(8)), anchor="w")
+        self.meta.pack(side="left")
+        self.link = tk.Label(head, text="", bg=BG, fg=ACCENT_HI, font=(FONT, fs(8)),
+                             cursor="hand2", anchor="w")
+        self.link.pack(side="left", padx=(px(6), 0))
+        self.link.bind("<Button-1>", lambda e: self._link_cmd and self._link_cmd())
+        self._link_cmd = None
+        self.status = tk.Label(head, text="", bg=BG, fg=FAINT, font=(FONT, fs(8)), anchor="w")
+        self.status.pack(side="left", padx=(px(8), 0))
+        if on_delete:
+            self.delete_btn = tk.Label(head, text="Delete…", bg=BG, fg=FAINT, cursor="hand2",
+                                       font=(FONT, fs(9)))
+            self.delete_btn.pack(side="right", padx=(px(12), 0))
+            self.delete_btn.bind("<Button-1>", lambda e: self.on_delete(self.note_id))
+            app._hover(self.delete_btn, BG, BG, fg_on=FG, fg_off=FAINT)
+        self.fix_btn = tk.Label(head, text="", bg=BG, fg=ACCENT_HI, cursor="hand2",
+                                font=(FONT, fs(9)))
+        self.fix_btn.pack(side="right")
+        self.fix_btn.bind("<Button-1>", self._fix_click)
+        Tooltip(self.fix_btn, "Claude corrects spelling, grammar and names. You compare "
+                              "both versions before anything changes.")
+        self.undo_btn = tk.Label(head, text="Undo correction", bg=BG, fg=FAINT, cursor="hand2",
+                                 font=(FONT, fs(9)))
+        self.undo_btn.bind("<Button-1>", lambda e: self.undo_fix())
+
+        # the note itself
+        self.body = tk.Frame(self.frame, bg=BG)
+        self.body.pack(fill="both", expand=True, pady=(px(6), 0))
+        self.text = tk.Text(self.body, wrap="word", bg=BG, fg=FG, insertbackground=FG,
+                            relief="flat", font=(FONT, fs(10)), padx=px(4), pady=px(6),
+                            borderwidth=0, highlightthickness=0, spacing1=px(2), spacing3=px(4),
+                            undo=True, selectbackground=SURFACE_HI, height=4)
+        self.text.pack(fill="both", expand=True)
+        self.text.tag_configure("ph", foreground=FAINT)
+        self.text.bind("<KeyRelease>", lambda e: self._changed())
+        self.text.bind("<<Paste>>", lambda e: self.text.after(10, self._changed), add="+")
+        self.text.bind("<FocusIn>", self._hide_ph)
+        self.text.bind("<FocusOut>", lambda e: (self.flush(), self._show_ph()))
+        self.text.bind("<Control-t>", self._insert_time)
+        self.text.bind("<Control-T>", self._insert_time)
+
+        # Claude's correction: your version | Claude's version
+        self.cmp = tk.Frame(self.frame, bg=BG)
+        top = tk.Frame(self.cmp, bg=BG)
+        top.pack(fill="x", pady=(px(10), px(6)))
+        tk.Label(top, text="Claude's correction", bg=BG, fg=FG,
+                 font=(FONT, fs(10), "bold")).pack(side="left")
+        self.cmp_count = tk.Label(top, text="", bg=BG, fg=FAINT, font=(FONT, fs(8)))
+        self.cmp_count.pack(side="left", padx=(px(8), 0))
+        legend = tk.Frame(top, bg=BG)
+        legend.pack(side="right")
+        tk.Label(legend, text=" removed ", bg=DEL_BG, fg=DEL_FG,
+                 font=(FONT, fs(8), "overstrike")).pack(side="left", padx=(0, px(4)))
+        tk.Label(legend, text=" added ", bg=INS_BG, fg=INS_FG, font=(FONT, fs(8))).pack(side="left")
+        btns = tk.Frame(self.cmp, bg=BG)
+        btns.pack(side="bottom", fill="x", pady=(px(10), px(2)))
+        self.apply_btn = Pill(btns, "Apply Claude's version", fg="#ffffff", bg=ACCENT, size=9,
+                              height=30, command=self.apply_fix)
+        self.apply_btn.pack(side="left")
+        self.apply_btn.bind("<Enter>", lambda e: self.apply_btn.set(
+            "Apply Claude's version", "#ffffff", ACCENT_HI))
+        self.apply_btn.bind("<Leave>", lambda e: self.apply_btn.set(
+            "Apply Claude's version", "#ffffff", ACCENT))
+        self.keep_btn = Pill(btns, "Keep mine", fg=FG, bg=SURFACE, size=9, height=30,
+                             command=self.dismiss_fix)
+        self.keep_btn.pack(side="left", padx=(px(8), 0))
+        self.keep_btn.bind("<Enter>", lambda e: self.keep_btn.set("Keep mine", FG, SURFACE_HI))
+        self.keep_btn.bind("<Leave>", lambda e: self.keep_btn.set("Keep mine", FG, SURFACE))
+        self.panes = tk.Frame(self.cmp, bg=BG)
+        self.panes.pack(fill="both", expand=True)
+        self.mine_box, self.mine = self._pane("Your version")
+        self.ai_box, self.ai = self._pane("Claude's version · you can still edit it")
+        self.mine.configure(state="disabled", cursor="arrow")
+        self.ai.bind("<KeyRelease>", lambda e: self._schedule_diff())
+        self._wide = None
+        self.frame.bind("<Configure>", lambda e: self._arrange(), add="+")
+        self._sync_head()
+        self._show_ph()
+
+    # -- parts ----------------------------------------------------------------------
+    def _pane(self, label):
+        box = tk.Frame(self.panes, bg=BG)
+        tk.Label(box, text=label, bg=BG, fg=MUTED, font=(FONT, fs(8), "bold"),
+                 anchor="w").pack(fill="x")
+        t = tk.Text(box, wrap="word", bg=SURFACE, fg=FG, insertbackground=FG, relief="flat",
+                    font=(FONT, fs(10)), padx=px(8), pady=px(6), borderwidth=0,
+                    highlightthickness=0, spacing1=px(2), spacing3=px(4), height=4,
+                    selectbackground=SURFACE_HI, undo=True)
+        t.pack(fill="both", expand=True, pady=(px(4), 0))
+        t.tag_configure("del", background=DEL_BG, foreground=DEL_FG, overstrike=True)
+        t.tag_configure("ins", background=INS_BG, foreground=INS_FG)
+        return box, t
+
+    def _arrange(self, force=False):
+        """Side by side when there is room, one above the other when not."""
+        try:
+            wide = self.frame.winfo_width() >= px(560)
+        except Exception:
+            return
+        if wide == self._wide and not force:
+            return
+        self._wide = wide
+        for box in (self.mine_box, self.ai_box):
+            box.pack_forget()
+        if wide:
+            self.mine_box.pack(side="left", fill="both", expand=True, padx=(0, px(6)))
+            self.ai_box.pack(side="left", fill="both", expand=True, padx=(px(6), 0))
+        else:
+            self.mine_box.pack(fill="both", expand=True, pady=(0, px(8)))
+            self.ai_box.pack(fill="both", expand=True)
+
+    def set_context(self, meta="", link="", link_cmd=None):
+        self.meta.configure(text=meta)
+        self.link.configure(text=link)
+        self._link_cmd = link_cmd
+        self.link.configure(cursor="hand2" if link_cmd else "", fg=ACCENT_HI if link_cmd else FAINT)
+
+    # -- placeholder ------------------------------------------------------------------
+    def _show_ph(self, _e=None):
+        if self._ph or self.text.get("1.0", "end-1c") or self.pending_fix:
+            return
+        try:
+            if self.app.root.focus_get() is self.text:
+                return
+        except Exception:
+            pass
+        self._ph = True
+        self.text.insert("1.0", self.placeholder, "ph")
+
+    def _hide_ph(self, _e=None):
+        if self._ph:
+            self._ph = False
+            self.text.delete("1.0", "end")
+
+    def _title_show_ph(self):
+        e = self.title_entry
+        if e is None or self._title_ph or e.get().strip():
+            return
+        self._title_ph = True
+        e.delete(0, "end")
+        e.insert(0, note_title(self.note or {}, self._meeting_title()) if self.note and
+                 note_has_text(self.note) else "Untitled note")
+        e.configure(fg=FAINT)
+
+    def _title_focus_in(self, _e=None):
+        if self._title_ph:
+            self._title_ph = False
+            self.title_entry.delete(0, "end")
+            self.title_entry.configure(fg=FG)
+
+    def _meeting_title(self):
+        n = self.note or {}
+        e = find_meeting(n.get("meeting_id")) if n.get("meeting_id") else None
+        return e["title"] if e else n.get("meeting_title", "")
+
+    # -- reading and saving -------------------------------------------------------------
+    def current_text(self):
+        return "" if self._ph else self.text.get("1.0", "end-1c")
+
+    def current_title(self):
+        if self.title_entry is None:
+            return (self.note or {}).get("title", "")
+        return "" if self._title_ph else self.title_entry.get().strip()
+
+    def load(self, note_id, flush=True):
+        """Show a note (None: an empty editor that makes a note when you type).
+        flush=False: the note on disk is newer than the editor (don't save over it)."""
+        if flush:
+            self.flush()
+        elif self._save_job:
+            self.frame.after_cancel(self._save_job)
+            self._save_job = None
+        n = read_note(note_id) if note_id else None
+        self.note_id = n["id"] if n else None
+        self.note = n
+        self._loading = True
+        try:
+            self.text.configure(state="normal")
+            self.text.delete("1.0", "end")
+            self._ph = False
+            if n:
+                self.text.insert("1.0", n["text"])
+            self.text.edit_reset()
+            if self.title_entry is not None:
+                self._title_ph = False
+                self.title_entry.delete(0, "end")
+                self.title_entry.configure(fg=FG)
+                if n and n["title"]:
+                    self.title_entry.insert(0, n["title"])
+                else:
+                    self._title_show_ph()
+        finally:
+            self._loading = False
+        self.pending_fix = bool(self.note_id) and self.note_id in self.app._fixing
+        self.status.configure(text="")
+        if n and n["ai_text"]:
+            self.show_compare()
+        else:
+            self.hide_compare()
+        self._show_ph()
+
+    def _changed(self, _e=None):
+        if self._loading or self._ph:
+            return
+        if self._save_job:
+            self.frame.after_cancel(self._save_job)
+        self._save_job = self.frame.after(self.SAVE_MS, self.flush)
+
+    def flush(self):
+        """Save now if the text or title changed."""
+        if self._save_job:
+            try:
+                self.frame.after_cancel(self._save_job)
+            except Exception:
+                pass
+            self._save_job = None
+        if self.pending_fix or self.comparing:
+            return
+        text, title = self.current_text(), self.current_title()
+        if self.note_id is None:
+            if not text.strip() and not title.strip() or self.make_note is None:
+                return
+            try:
+                self.note = self.make_note()
+            except Exception as e:
+                log.info("Could not create a note: %s", e)
+                self.app.toast("Could not save the note")
+                return
+            self.note_id = self.note["id"]
+        n = read_note(self.note_id)
+        if n is None:
+            return                                   # deleted meanwhile
+        if n["text"] == text and n["title"] == title:
+            return
+        n["text"], n["title"] = text, title
+        try:
+            save_note(n)
+        except OSError as e:
+            log.info("Could not save note: %s", e)
+            self.status.configure(text="Not saved: " + str(e)[:60], fg=WARN)
+            return
+        self.note = n
+        self.status.configure(text=f"Saved {datetime.datetime.now():%H:%M}", fg=FAINT)
+        if self.on_saved:
+            self.on_saved(n)
+
+    def _insert_time(self, _e=None):
+        self._hide_ph()
+        self.text.insert("insert", f"[{datetime.datetime.now():%H:%M}] ")
+        self._changed()
+        return "break"
+
+    def focus(self):
+        self._hide_ph()
+        self.text.focus_set()
+
+    # -- Fix with Claude ------------------------------------------------------------------
+    def _sync_head(self):
+        connected = self.app.claude_connected()
+        if self.comparing:
+            self.fix_btn.configure(text="")
+        elif self.pending_fix:
+            self.fix_btn.configure(text="Claude is correcting…  ·  cancel", fg=FAINT,
+                                   cursor="hand2")
+        else:
+            has = bool(self.current_text().strip())
+            self.fix_btn.configure(text="✦ Fix with Claude",
+                                   fg=ACCENT_HI if connected and has else FAINT,
+                                   cursor="hand2" if has else "")
+        show_undo = bool(self.note and self.note.get("previous_text")) and not self.comparing \
+            and not self.pending_fix
+        if show_undo and not self.undo_btn.winfo_ismapped():
+            self.undo_btn.pack(side="right", padx=(0, px(12)), before=self.fix_btn)
+        elif not show_undo and self.undo_btn.winfo_ismapped():
+            self.undo_btn.pack_forget()
+        self.text.configure(state="disabled" if self.pending_fix else "normal")
+
+    def _fix_click(self, _e=None):
+        if self.pending_fix:
+            self.cancel_fix()
+            return
+        if self.comparing:
+            return
+        if not self.app.claude_connected():
+            self.app.toast("Claude isn't connected: type “open Sidenote” in a Claude chat")
+            return
+        self.flush()
+        if not self.note_id or not self.current_text().strip():
+            self.app.toast("Write something first")
+            return
+        question_queue.put({"scope": "note_fix", "note_id": self.note_id})
+        live.last_activity = time.time()
+        self.app._fixing.add(self.note_id)
+        self.pending_fix = True
+        self.status.configure(text="Editing is paused until Claude is done", fg=FAINT)
+        self._sync_head()
+
+    def cancel_fix(self):
+        self.app._fixing.discard(self.note_id)
+        self.pending_fix = False
+        self.status.configure(text="")
+        self._sync_head()
+
+    def show_compare(self):
+        n = self.note
+        if not n or not n["ai_text"]:
+            return
+        self.comparing, self.pending_fix = True, False
+        self.app._fixing.discard(n["id"])
+        self.body.pack_forget()
+        self.cmp.pack(fill="both", expand=True)
+        self.ai.configure(state="normal")
+        self.ai.delete("1.0", "end")
+        self.ai.insert("1.0", n["ai_text"])
+        self.ai.edit_reset()
+        self._render_diff()
+        self.status.configure(text="")
+        self._sync_head()
+        self._arrange(force=True)
+
+    def hide_compare(self):
+        self.comparing = False
+        self.cmp.pack_forget()
+        if not self.body.winfo_ismapped():
+            self.body.pack(fill="both", expand=True, pady=(px(6), 0))
+        self._sync_head()
+
+    def _schedule_diff(self):
+        if self._diff_job:
+            self.frame.after_cancel(self._diff_job)
+        self._diff_job = self.frame.after(350, self._render_diff)
+
+    def _render_diff(self):
+        self._diff_job = None
+        mine = (self.note or {}).get("text", "")
+        ai = self.ai.get("1.0", "end-1c")
+        ops = word_diff(mine, ai)
+        m = self.mine
+        m.configure(state="normal")
+        m.delete("1.0", "end")
+        for op, a, _b in ops:
+            m.insert("end", a, ("del",) if op in ("delete", "replace") and a.strip() else ())
+        m.configure(state="disabled")
+        self.ai.tag_remove("ins", "1.0", "end")       # re-mark without rewriting it
+        pos = 0
+        for op, _a, b in ops:
+            if op in ("insert", "replace") and b.strip():
+                self.ai.tag_add("ins", f"1.0 + {pos} chars", f"1.0 + {pos + len(b)} chars")
+            pos += len(b)
+        n = sum(1 for op, a, b in ops if op != "equal" and (a.strip() or b.strip()))
+        self.cmp_count.configure(text=f"{n} change{'s' if n != 1 else ''}" if n
+                                 else "no changes: your note was already fine")
+
+    def apply_fix(self):
+        n = read_note(self.note_id)
+        if n is None:
+            return
+        n["previous_text"] = n["text"]
+        n["text"] = self.ai.get("1.0", "end-1c")
+        n["ai_text"] = ""
+        save_note(n)
+        self.comparing = False
+        self.load(n["id"], flush=False)
+        self.status.configure(text="Correction applied", fg=FAINT)
+        if self.on_saved:
+            self.on_saved(n)
+
+    def dismiss_fix(self):
+        n = read_note(self.note_id)
+        if n is None:
+            return
+        n["ai_text"] = ""
+        save_note(n, touch=False)
+        self.comparing = False
+        self.load(n["id"], flush=False)
+        self.status.configure(text="Kept your version", fg=FAINT)
+
+    def undo_fix(self):
+        n = read_note(self.note_id)
+        if n is None or not n["previous_text"]:
+            return
+        n["text"], n["previous_text"] = n["previous_text"], ""
+        save_note(n)
+        self.load(n["id"], flush=False)
+        self.status.configure(text="Back to your version", fg=FAINT)
+        if self.on_saved:
+            self.on_saved(n)
+
+
 def fmt_day_iso(iso):
     """'2026-11-12' -> 'Thu 12 Nov' (with the year if it isn't this year)."""
     try:
@@ -7200,8 +8132,12 @@ class Overlay:
         body = tk.Frame(self.paned, bg=BG)
         self.paned.add(body, minsize=60, stretch="always")
         self.body = body
+        self._fixing = set()               # notes Claude is correcting right now
+        self.live_view = "ask"             # the meeting screen shows: ask (Claude) or notes
+        self._build_view_switch(body)
         card = tk.Frame(body, bg=BG)                 # answers sit on the background
         card.pack(fill="both", expand=True, pady=(8, 0))
+        self.card = card
         # The conversation, like in Claude: your message, then Claude's reply.
         # Newest exchange on top; scroll down for the earlier ones.
         self.answer = tk.Text(card, wrap="word", bg=BG, fg=FG, relief="flat",
@@ -7227,6 +8163,16 @@ class Overlay:
         self._notice = None            # status shown above the conversation (or None)
         self._pending_hint = "Thinking…"   # under a question Claude hasn't answered yet
         self._feed_sig = None          # what the conversation view shows now
+
+        # your notes for this meeting (the Notes view, Ctrl+Tab)
+        self.live_notes = NoteEditor(
+            body, self, placeholder="Take notes here. They're saved with this meeting as you "
+                                    "type.\nCtrl+T adds the time \u00b7 Ctrl+Tab goes back to "
+                                    "Ask Claude")
+        self.live_notes.make_note = self._make_live_note
+        for w in (self.entry, self.live_notes.text, self.root):
+            w.bind("<Control-Tab>", self.toggle_live_view)
+        load_upcoming()
 
         self.root.bind("<Configure>", self._on_resize)
         self._set_answer("", empty=True)
@@ -7336,6 +8282,8 @@ class Overlay:
 
     def _update_suggestions(self):
         """Hide the suggested prompt while you are typing your own question."""
+        if self.live_view == "notes":
+            return
         typing = not self._placeholder_on and bool(self._input_text().strip())
         shown = bool(self.suggest_row.winfo_manager())
         if typing and shown:
@@ -7343,6 +8291,75 @@ class Overlay:
         elif not typing and not shown:
             self.suggest_row.pack(side="bottom", fill="x", padx=16, pady=self.SUGGEST_PADY,
                                   before=self.tail)
+
+    # ---- Ask Claude | Notes, on the meeting screen ------------------------------------
+    def _build_view_switch(self, parent):
+        row = tk.Frame(parent, bg=BG)
+        row.pack(fill="x", pady=(px(6), 0))
+        self.view_tabs = {}
+        for key, label in (("ask", "Ask Claude"), ("notes", "Notes")):
+            box = tk.Frame(row, bg=BG, cursor="hand2")
+            box.pack(side="left", padx=(0, px(16)))
+            lab = tk.Label(box, text=label, bg=BG, fg=MUTED, font=(FONT, fs(10)), cursor="hand2")
+            lab.pack(anchor="w")
+            bar = tk.Frame(box, bg=BG, height=2)
+            bar.pack(fill="x", pady=(px(3), 0))
+            for w in (box, lab, bar):
+                w.bind("<Button-1>", lambda e, k=key: self.set_live_view(k))
+            lab.bind("<Enter>", lambda e, k=key: self._view_tab_style(k, hover=True))
+            lab.bind("<Leave>", lambda e, k=key: self._view_tab_style(k))
+            self.view_tabs[key] = (lab, bar)
+        hint = tk.Label(row, text="Ctrl+Tab", bg=BG, fg=FAINT, font=(FONT, fs(8)))
+        hint.pack(side="right")
+        Tooltip(hint, "Ctrl+Tab switches between asking Claude and your notes")
+        self.view_row = row
+        for key in self.view_tabs:
+            self._view_tab_style(key)
+
+    def _view_tab_style(self, key, hover=False):
+        lab, bar = self.view_tabs[key]
+        on = key == getattr(self, "live_view", "ask")
+        text = "Notes" if key == "notes" else "Ask Claude"
+        if key == "notes" and getattr(self, "live_notes", None) is not None and \
+                self.live_notes.current_text().strip():
+            text = "Notes \u2022"                     # this meeting has notes
+        lab.configure(text=text, fg=FG if on or hover else MUTED,
+                      font=(FONT, fs(10), "bold") if on else (FONT, fs(10)))
+        bar.configure(bg=ACCENT if on else BG)
+
+    def toggle_live_view(self, _e=None):
+        if live.mode == "record" and self.screen == "live":
+            self.set_live_view("ask" if self.live_view == "notes" else "notes")
+        return "break"
+
+    def set_live_view(self, view):
+        if view == self.live_view:
+            (self.live_notes.focus() if view == "notes" else self.entry.focus_set())
+            return
+        self.live_view = view
+        if view == "notes":
+            self.card.pack_forget()
+            self.input_pill.pack_forget()
+            self.suggest_row.pack_forget()
+            self.live_notes.frame.pack(fill="both", expand=True, pady=(px(4), 0))
+            self.live_notes._sync_head()
+            self.live_notes.focus()
+        else:
+            self.live_notes.flush()
+            self.live_notes.frame.pack_forget()
+            self.card.pack(fill="both", expand=True, pady=(8, 0))
+            self.input_pill.pack(side="bottom", fill="x", padx=16, pady=(4, 0), before=self.tail)
+            self._update_suggestions()
+            self._clear_placeholder()
+            self.entry.focus_set()
+        for key in self.view_tabs:
+            self._view_tab_style(key)
+        self.root.after(30, self._layout)
+
+    def _make_live_note(self):
+        return create_note(meeting_id=transcript.meeting_id,
+                           meeting_title=transcript.display_title(),
+                           meeting_date=transcript.started.date().isoformat())
 
     def _on_return(self, event):
         if event.state & 0x0001:          # Shift+Enter: new line
@@ -7999,8 +9016,16 @@ class Overlay:
         except Exception as e:
             log.info("Could not show the Sidenote window: %s", e)
 
+    def flush_notes(self):
+        for ed in self._editors():
+            try:
+                ed.flush()
+            except Exception as e:
+                log.info("Could not save a note: %s", e)
+
     def on_close(self):
         """X ends the meeting (after a confirmation if a meeting is in progress)."""
+        self.flush_notes()
         count, _ = transcript.stats()
         if count and not transcript.ended_at:
             from tkinter import messagebox
@@ -8042,7 +9067,7 @@ class Overlay:
         bar.pack(side="top", fill="x", padx=12, pady=(10, 0))
         self.tab_live = IconTab(bar, "plus", "New meeting", lambda: self.select_tab("live"))
         self.tab_live.pack(side="left")
-        self.tab_past = IconTab(bar, "history", "Past meetings",
+        self.tab_past = IconTab(bar, "history", "Past meetings and notes",
                                 lambda: self.select_tab("meetings"))
         self.tab_past.pack(side="left", padx=(4, 0))
         self.menu_btn = tk.Label(bar, text="⋯", bg=BG, fg=MUTED, cursor="hand2",
@@ -8083,6 +9108,7 @@ class Overlay:
 
     def select_tab(self, name):
         """'live' (the ＋ tab) or 'meetings'. Recording goes on in the background."""
+        self.flush_notes()
         recording = live.mode == "record"
         for frame in (self.rec, self.start, self.hist):
             frame.pack_forget()
@@ -8134,7 +9160,8 @@ class Overlay:
     def _build_start(self):
         self.start = tk.Frame(self.root, bg=BG)
         inner = tk.Frame(self.start, bg=BG)
-        inner.place(relx=0.5, rely=0.42, anchor="center", relwidth=0.86)
+        inner.place(relx=0.5, rely=0.07, anchor="n", relwidth=0.86)
+        self.start_inner = inner
         tk.Label(inner, text="New meeting", bg=BG, fg=FG, font=(SERIF, fs(22)),
                  anchor="w").pack(fill="x")
         self.start_sub = tk.Label(
@@ -8162,6 +9189,131 @@ class Overlay:
                                       bg=BG, fg=FAINT, font=(FONT, fs(9)), anchor="w", justify="left",
                                       wraplength=px(330))
         self._start_offline_shown = False
+        # your next meetings (from your calendar, read by Claude)
+        self.up_frame = tk.Frame(inner, bg=BG)
+        self.up_frame.pack(fill="x", pady=(px(34), 0))
+        head = tk.Frame(self.up_frame, bg=BG)
+        head.pack(fill="x")
+        tk.Label(head, text="UPCOMING", bg=BG, fg=FAINT, font=(FONT, fs(8), "bold"),
+                 anchor="w").pack(side="left")
+        self.up_refresh = tk.Label(head, text="\u21bb", bg=BG, fg=FAINT, cursor="hand2",
+                                   font=(FONT, fs(11)))
+        self.up_refresh.pack(side="right")
+        self.up_refresh.bind("<Button-1>", lambda e: self.refresh_calendar())
+        self._hover(self.up_refresh, BG, BG, fg_on=FG, fg_off=FAINT)
+        Tooltip(self.up_refresh, "Read your calendar again")
+        tk.Frame(self.up_frame, bg=LINE, height=1).pack(fill="x", pady=(px(6), px(4)))
+        self.up_list = tk.Frame(self.up_frame, bg=BG)
+        self.up_list.pack(fill="x")
+        self._up_sig = None
+        self._up_at = 0.0
+
+    # ---- upcoming meetings on the ＋ tab -----------------------------------------------
+    UPCOMING_SHOWN = 6
+
+    def refresh_calendar(self):
+        if not self.claude_connected():
+            self.toast("Claude isn't connected: type \u201copen Sidenote\u201d in a Claude chat")
+            return
+        question_queue.put({"scope": "calendar"})
+        live.last_activity = time.time()
+        upcoming["asked_at"] = 0.0
+        self.toast("Reading your calendar\u2026")
+
+    @staticmethod
+    def _when_label(ev, now):
+        start, end = ev["_start"], ev["_end"]
+        if start <= now < end:
+            return "now"
+        mins = int((start - now).total_seconds() // 60)
+        if start.date() == now.date() and mins < 60:
+            return f"in {max(1, mins)} min"
+        if start.date() == now.date() and mins < 180:
+            return f"in {mins // 60} h {mins % 60} min"
+        return ""
+
+    def render_upcoming(self, force=False):
+        """Today's and tomorrow's meetings; 'Join' opens the call and starts recording."""
+        now = datetime.datetime.now()
+        events = upcoming_events(now)[:self.UPCOMING_SHOWN]
+        connected = self.claude_connected()
+        if events:
+            empty = ""
+        elif upcoming["available"] is False:
+            empty = ("No calendar in this Claude chat. Connect Google Calendar in Claude to "
+                     "see your next meetings here.")
+        elif upcoming["fetched_at"] or upcoming["available"]:
+            empty = "No more meetings today or tomorrow."
+        elif connected:
+            empty = "Reading your calendar\u2026"
+        else:
+            empty = "Connect Claude to see your next meetings here."
+        sig = (tuple((e.get("id"), e["title"], e["_start"], e.get("url"), self._when_label(e, now))
+                     for e in events), empty)
+        if sig == self._up_sig and not force:
+            return
+        self._up_sig = sig
+        for w in self.up_list.winfo_children():
+            w.destroy()
+        if empty:
+            tk.Label(self.up_list, text=empty, bg=BG, fg=FAINT, font=(FONT, fs(9)), anchor="w",
+                     justify="left", wraplength=px(330)).pack(fill="x", pady=(px(4), 0))
+            return
+        day = None
+        for ev in events:
+            d = ev["_start"].date()
+            if d != day:
+                day = d
+                label = "Today" if d == now.date() else "Tomorrow" if \
+                    d == now.date() + datetime.timedelta(days=1) else fmt_day(d)
+                tk.Label(self.up_list, text=label, bg=BG, fg=MUTED, font=(FONT, fs(8), "bold"),
+                         anchor="w").pack(fill="x", pady=(px(8), px(2)))
+            self._upcoming_row(ev, now)
+
+    def _upcoming_row(self, ev, now):
+        row = tk.Frame(self.up_list, bg=BG, padx=px(6), pady=px(6))
+        row.pack(fill="x")
+        when = tk.Label(row, text=ev["_start"].strftime("%H:%M"), bg=BG, fg=MUTED,
+                        font=(FONT, fs(9)), width=5, anchor="nw")
+        when.pack(side="left", anchor="n")
+        url = ev.get("url") or ""
+        if url:
+            is_meet = "meet.google.com" in url
+            text = "Join Meet" if is_meet else "Join"
+            hot = ev["_start"] - datetime.timedelta(minutes=10) <= now
+            btn = Pill(row, text, fg="#ffffff" if hot else FG, bg=ACCENT if hot else SURFACE_HI,
+                       parent_bg=BG, size=8, height=24, command=lambda e=ev: self.join_event(e))
+            btn.pack(side="right", anchor="n")
+            btn.bind("<Enter>", lambda _e, b=btn, t=text, h=hot: b.set(
+                t, "#ffffff", ACCENT_HI) if h else b.set(t, FG, LINE))
+            btn.bind("<Leave>", lambda _e, b=btn, t=text, h=hot: b.set(
+                t, "#ffffff" if h else FG, ACCENT if h else SURFACE_HI))
+        texts = tk.Frame(row, bg=BG)
+        texts.pack(side="left", fill="x", expand=True, padx=(px(6), px(8)))
+        title = ev["title"] if len(ev["title"]) <= 44 else ev["title"][:43] + "\u2026"
+        tk.Label(texts, text=title, bg=BG, fg=FG, font=(FONT, fs(9), "bold"), anchor="w",
+                 justify="left").pack(fill="x")
+        n = len(ev.get("attendees") or [])
+        bits = [self._when_label(ev, now), ev["_end"].strftime("until %H:%M"),
+                f"{n} {'person' if n == 1 else 'people'}" if n else "",
+                "" if url else "no call link"]
+        tk.Label(texts, text=" \u00b7 ".join(b for b in bits if b), bg=BG,
+                 fg=ACCENT_HI if bits[0] == "now" else FAINT, font=(FONT, fs(8)),
+                 anchor="w").pack(fill="x")
+        if ev.get("attendees"):
+            Tooltip(texts, ", ".join(ev["attendees"][:12]))
+
+    def join_event(self, ev):
+        """Open the call in the browser and start recording it with its title and people."""
+        url = ev.get("url") or ""
+        if not url:
+            return
+        self._open_url(url)
+        code = meet_code(url)
+        if code:
+            MEET_CALLS_SEEN.add(code)          # the call watcher must not start it again
+        self.start_recording(event_info(ev))
+        self.toast(f"Opening {ev['title'][:40]} \u00b7 recording started", seconds=6)
 
     def start_recording(self, info=None):
         """Start a meeting (＋ tab, the menu, or Claude when the user asked)."""
@@ -8195,6 +9347,8 @@ class Overlay:
             log.info("Could not start Live Captions: %s", e)
         self.select_tab("live")
         self._reset_view("Meeting started")
+        self.live_notes.load(None)                  # a new meeting: new notes
+
 
     def _end_btn_click(self, _e=None):
         if transcript.ended_at:
@@ -8233,6 +9387,20 @@ class Overlay:
         side = tk.Frame(self.hist, bg=BG, width=px(240))
         side.pack(side="left", fill="y", padx=(px(10), 0), pady=(px(8), 0))
         side.pack_propagate(False)
+        kinds = tk.Frame(side, bg=BG)
+        kinds.pack(fill="x", padx=(px(10), px(4)), pady=(px(2), px(6)))
+        self.h_kind_tabs = {}
+        for key, label in (("all", "All"), ("meetings", "Meetings"), ("notes", "Notes")):
+            lab = tk.Label(kinds, text=label, bg=BG, fg=MUTED, font=(FONT, fs(9)), cursor="hand2",
+                           padx=px(7), pady=px(2))
+            lab.pack(side="left", padx=(0, px(2)))
+            lab.bind("<Button-1>", lambda e, k=key: self._h_set_kind(k))
+            self.h_kind_tabs[key] = lab
+        new = tk.Label(kinds, text="\uff0b Note", bg=BG, fg=ACCENT_HI, font=(FONT, fs(9)),
+                       cursor="hand2")
+        new.pack(side="right")
+        new.bind("<Button-1>", lambda e: self._h_new_note())
+        Tooltip(new, "A new note, not tied to a meeting")
         self.h_list = tk.Text(side, wrap="none", bg=BG, fg=FG, relief="flat", font=(FONT, fs(9)),
                               padx=px(4), pady=px(2), borderwidth=0, highlightthickness=0,
                               cursor="arrow")
@@ -8244,6 +9412,8 @@ class Overlay:
                         spacing1=px(7))
         L.tag_configure("row_meta", foreground=FAINT, font=(FONT, fs(8)), lmargin1=px(10),
                         spacing1=px(2), spacing3=px(7))
+        L.tag_configure("note_icon", foreground=ACCENT_HI)
+        L.tag_configure("badge", foreground=ACCENT_HI, font=(FONT, fs(8)))
         L.tag_configure("hover", background=SURFACE)
         L.tag_configure("picked", background=SURFACE_HI)      # the meeting shown in the center
         L.tag_raise("picked")
@@ -8254,6 +9424,7 @@ class Overlay:
         main = tk.Frame(self.hist, bg=BG)
         main.pack(side="left", fill="both", expand=True, padx=(px(22), px(16)), pady=(px(8), 0))
         self.h_main = main
+        self.h_confirm = tk.Frame(main, bg=SURFACE, padx=px(14), pady=px(12))   # delete choices
         # the ask box is always at the bottom
         ask = tk.Frame(main, bg=BG)
         ask.pack(side="bottom", fill="x", pady=(px(8), 0))
@@ -8298,7 +9469,19 @@ class Overlay:
         t.tag_configure("claude_badge", foreground=ACCENT_HI, font=(FONT, fs(8)))
         t.tag_configure("hover", background=SURFACE)
         t.tag_configure("faint", foreground=FAINT)
+        t.tag_configure("note_preview", foreground=FG, lmargin1=px(14), lmargin2=px(14),
+                        spacing1=px(2))
+        t.tag_configure("note_bar", foreground=ACCENT, font=(FONT, fs(10)))
+        t.tag_configure("del_link", foreground=FAINT, font=(FONT, fs(9)))
         t.configure(state="disabled")
+        # a note, in place of the meeting view
+        self.h_note = NoteEditor(self.h_paned, self, placeholder="Write your note\u2026",
+                                 show_title=True, on_saved=self._h_note_saved,
+                                 on_delete=lambda nid: self._h_ask_delete(note_id=nid))
+        self.h_kind = "all"              # the list shows: all, meetings or notes
+        self.h_note_id = None            # note shown in the center ('new': not saved yet)
+        self._h_notes = []
+        self._h_center_on = "text"
         # the conversation panel
         self.h_chat = tk.Frame(self.h_paned, bg=BG)
         tk.Frame(self.h_chat, bg=LINE, height=1).pack(fill="x")
@@ -8341,7 +9524,8 @@ class Overlay:
             e.configure(state="disabled")
             self._h_ph_on = True
             return
-        text = "Ask about this meeting" if self.h_selected else "Ask about all your meetings"
+        text = ("Ask about this note" if self.h_note_id and self.h_note_id != "new" else
+                "Ask about this meeting" if self.h_selected else "Ask about all your meetings")
         if on and (self._h_ph_on or not e.get().strip()):
             e.delete(0, "end")
             e.insert(0, text)
@@ -8376,13 +9560,27 @@ class Overlay:
             except Exception as e:
                 log.info("Past meetings not readable: %s", e)
                 self._h_entries = []
+            try:
+                self._h_notes = notes_all()
+            except Exception as e:
+                log.info("Notes not readable: %s", e)
+                self._h_notes = []
         if self.h_selected and not any(e["id"] == self.h_selected for e in self._h_entries):
             self.h_selected = None
+        if self.h_note_id and self.h_note_id != "new" and \
+                not any(n["id"] == self.h_note_id for n in self._h_notes):
+            self.h_note_id = None
         self._h_render_list()
-        if self.h_selected:
-            self._h_render_detail()
+        if self.h_note_id:
+            self._h_center("note")
         else:
-            self._h_render_all()
+            self._h_center("text")
+            if self.h_selected:
+                self._h_render_detail()
+            elif self.h_kind == "notes":
+                self._h_render_notes_home()
+            else:
+                self._h_render_all()
         if self._h_ph_on:
             self._h_ph_on = False
             self.h_entry.delete(0, "end")
@@ -8406,36 +9604,215 @@ class Overlay:
         return ("Today" if days <= 0 else "Yesterday" if days == 1 else
                 "This week" if days < 7 else "This month" if days < 31 else "Earlier")
 
+    def _h_rows(self):
+        """The left list: meetings and notes, newest first. 'All' shows meetings and
+        the notes that aren't part of a meeting; a meeting's notes show on its row."""
+        ids = {e["id"] for e in self._h_entries}
+        by_meeting = {}
+        for n in self._h_notes:
+            if n["meeting_id"] in ids and not n["meeting_deleted"] and note_has_text(n):
+                by_meeting.setdefault(n["meeting_id"], []).append(n)
+        rows = []
+        if self.h_kind in ("all", "meetings"):
+            rows += [("m", e["date"], e["start"], e) for e in self._h_entries]
+        if self.h_kind in ("all", "notes"):
+            for n in self._h_notes:
+                attached = n["meeting_id"] in ids and not n["meeting_deleted"]
+                if self.h_kind == "all" and attached:
+                    continue
+                if not note_has_text(n) and n["id"] != self.h_note_id:
+                    continue
+                rows.append(("n", n["created"][:10], n["created"][11:16], n))
+        rows.sort(key=lambda r: (r[1], r[2]), reverse=True)
+        return rows, by_meeting
+
     def _h_render_list(self):
         L = self.h_list
         top = L.yview()[0]
+        for key, lab in self.h_kind_tabs.items():
+            on = key == self.h_kind
+            lab.configure(bg=SURFACE_HI if on else BG, fg=FG if on else MUTED)
         L.configure(state="normal")
         L.delete("1.0", "end")
-        L.insert("end", "All meetings\n", ("row_title", "all"))
-        L.insert("end", f"{len(self._h_entries)} meetings\n", ("row_meta", "all"))
-        self._h_bind_row(L, "all", lambda: self.history_open(None))
-        if self.h_selected is None:
-            L.tag_add("picked", "all.first", "all.last")
+        rows, by_meeting = self._h_rows()
+        titles = {e["id"]: e["title"] for e in self._h_entries}
+        if self.h_kind != "notes":
+            L.insert("end", "All meetings\n", ("row_title", "all"))
+            L.insert("end", f"{len(self._h_entries)} meetings\n", ("row_meta", "all"))
+            self._h_bind_row(L, "all", lambda: self.history_open(None))
+            if self.h_selected is None and not self.h_note_id:
+                L.tag_add("picked", "all.first", "all.last")
+        if self.h_note_id == "new":                  # a note being written, not saved yet
+            L.insert("end", "\u270e  ", ("row_title", "note_icon", "newrow"))
+            L.insert("end", "New note\n", ("row_title", "newrow"))
+            L.insert("end", "Note \u00b7 not saved yet\n", ("row_meta", "newrow"))
+            L.tag_add("picked", "newrow.first", "newrow.last")
         group = None
-        for i, e in enumerate(self._h_entries):
-            g = self._group_of(e)
+        for i, (kind, date, start, x) in enumerate(rows):
+            g = self._group_of({"date": date})
             if g != group:
                 L.insert("end", g.upper() + "\n", "group")
                 group = g
-            tag = f"m{i}"
-            title = e["title"] if len(e["title"]) <= 30 else e["title"][:29] + "…"
-            L.insert("end", title + "\n", ("row_title", tag))
-            when = e["start"] if g in ("Today", "Yesterday") else f"{_day_label(e).rsplit(' ', 1)[0]}"
-            L.insert("end", when + "\n", ("row_meta", tag))
-            self._h_bind_row(L, tag, lambda m=e["id"]: self.history_open(m))
-            if e["id"] == self.h_selected:
+            day = start if g in ("Today", "Yesterday") else _day_label({"date": date}).rsplit(" ", 1)[0]
+            if kind == "m":
+                tag = f"m{i}"
+                title = x["title"] if len(x["title"]) <= 30 else x["title"][:29] + "\u2026"
+                L.insert("end", title + "\n", ("row_title", tag))
+                L.insert("end", day, ("row_meta", tag))
+                if by_meeting.get(x["id"]):
+                    L.insert("end", "  \u00b7  \u270e notes", ("row_meta", "badge", tag))
+                L.insert("end", "\n", ("row_meta", tag))
+                self._h_bind_row(L, tag, lambda m=x["id"]: self.history_open(m))
+                picked = x["id"] == self.h_selected and not self.h_note_id
+            else:
+                tag = f"n{i}"
+                title = note_title(x)
+                title = title if len(title) <= 27 else title[:26] + "\u2026"
+                L.insert("end", "\u270e  ", ("row_title", "note_icon", tag))
+                L.insert("end", title + "\n", ("row_title", tag))
+                if x["meeting_id"] and not x["meeting_deleted"] and x["meeting_id"] in titles:
+                    src = titles[x["meeting_id"]]
+                    meta = "Note \u00b7 " + (src if len(src) <= 22 else src[:21] + "\u2026")
+                elif x["meeting_id"]:
+                    meta = "Note \u00b7 meeting deleted"
+                else:
+                    meta = f"Note \u00b7 {day}"
+                L.insert("end", meta + "\n", ("row_meta", tag))
+                self._h_bind_row(L, tag, lambda n=x["id"]: self.note_open(n))
+                picked = x["id"] == self.h_note_id
+            if picked:
                 L.tag_add("picked", f"{tag}.first", f"{tag}.last")
-        if not self._h_entries:
-            L.insert("end", "\nNo meetings yet.\nStart one with ＋", "row_meta")
+        if not rows and self.h_note_id != "new":
+            L.insert("end", "\nNo notes yet.\nStart one with \uff0b Note" if self.h_kind == "notes"
+                     else "\nNo meetings yet.\nStart one with \uff0b", "row_meta")
         L.configure(state="disabled")
         L.yview_moveto(top)
 
+    def _h_set_kind(self, kind):
+        self.h_kind = kind
+        if kind == "meetings" and self.h_note_id:
+            self._h_leave_note()
+        if kind == "notes":
+            self.h_selected = None
+        self.history_render()
+
+    def _h_center(self, which):
+        """Show the meeting view (a read-only text) or the note editor in the center."""
+        if which == self._h_center_on:
+            return
+        want = self.h_note.frame if which == "note" else self.h_text
+        other = self.h_text if which == "note" else self.h_note.frame
+        if str(other) in [str(p) for p in self.h_paned.panes()]:
+            self.h_paned.forget(other)
+        opts = {"stretch": "always", "minsize": px(120)}
+        if self._h_chat_shown:
+            self.h_paned.add(want, before=self.h_chat, **opts)
+        else:
+            self.h_paned.add(want, **opts)
+        self._h_center_on = which
+
+    def _h_leave_note(self):
+        self.h_note.flush()
+        self.h_note_id = None
+
+    def note_open(self, note_id):
+        self.h_note.flush()
+        self.h_selected = None
+        self.h_note_id = note_id
+        self.h_note.make_note = None
+        self.h_note.load(note_id)
+        self._h_note_context()
+        self.history_render()
+        if self._h_ph_on:
+            self._h_ph_on = False
+            self.h_entry.delete(0, "end")
+            self._h_placeholder(True)
+
+    def _h_new_note(self, meeting=None):
+        """A new note (saved once you type). meeting: a past meeting it belongs to."""
+        self.h_note.flush()
+        if self.h_kind == "meetings":
+            self.h_kind = "all"
+        self.h_selected = None
+        self.h_note_id = "new"
+        if meeting:
+            self.h_note.make_note = lambda m=meeting: create_note(
+                meeting_id=m["id"], meeting_title=m["title"], meeting_date=m["date"])
+        else:
+            self.h_note.make_note = lambda: create_note()
+        self.h_note.load(None)
+        self._h_new_for = meeting
+        self._h_note_context()
+        self.history_render()
+        self.h_note.focus()
+
+    def _h_note_context(self):
+        """The line under the note's title: when it was started, and its meeting."""
+        n = self.h_note.note
+        meeting = None
+        if n and n["meeting_id"] and not n["meeting_deleted"]:
+            meeting = find_meeting(n["meeting_id"])
+        elif not n and self.h_note_id == "new":
+            meeting = getattr(self, "_h_new_for", None)
+        if n:
+            try:
+                d = datetime.datetime.fromisoformat(n["created"])
+                meta = f"{fmt_day(d.date())}, {d:%H:%M}"
+            except ValueError:
+                meta = ""
+        else:
+            meta = "New note"
+        if meeting:
+            self.h_note.set_context(meta + "  \u00b7  from", meeting["title"] + " \u203a",
+                                    lambda m=meeting["id"]: self.history_open(m))
+        elif n and n["meeting_id"]:
+            self.h_note.set_context(meta + "  \u00b7  from a deleted meeting",
+                                    n["meeting_title"] or "", None)
+        else:
+            self.h_note.set_context(meta + ("  \u00b7  standalone note" if meta else ""), "", None)
+
+    def _h_note_saved(self, n):
+        first = self.h_note_id == "new"
+        self.h_note_id = n["id"]
+        self.h_note.make_note = None
+        try:
+            self._h_notes = notes_all()
+        except Exception:
+            pass
+        self._h_render_list()
+        if first:
+            self._h_note_context()
+            self._h_placeholder(True)
+
+    def _h_render_notes_home(self):
+        """Notes, with nothing picked: the most recent ones, to open."""
+        self._h_clear()
+        t = self.h_text
+        notes = [n for n in self._h_notes if note_has_text(n)]
+        t.insert("end", "Notes\n", "big")
+        t.insert("end", f"{len(notes)} note{'s' if len(notes) != 1 else ''} \u00b7 ", "meta")
+        t.insert("end", "\uff0b New note", ("link", "newnote"))
+        self._h_bind_row(t, "newnote", lambda: self._h_new_note())
+        t.insert("end", "\n")
+        titles = {e["id"]: e["title"] for e in self._h_entries}
+        for i, n in enumerate(notes[:20]):
+            tag = f"nh{i}"
+            src = titles.get(n["meeting_id"]) if not n["meeting_deleted"] else ""
+            t.insert("end", note_title(n) + "\n", ("dec_meeting", tag))
+            when = n["created"][:10]
+            t.insert("end", fmt_day_iso(when) + (f" \u00b7 {src}" if src else "") + "\n",
+                     ("meta", "dec_item"))
+            body = [l for l in (n["text"] or "").splitlines() if l.strip()][:2]
+            if body:
+                t.insert("end", "\n".join(body) + "\n", ("note_preview", "faint"))
+            self._h_bind_row(t, tag, lambda x=n["id"]: self.note_open(x))
+        t.configure(state="disabled")
+
     def history_open(self, meeting_id):
+        if self.h_note_id:
+            self._h_leave_note()
+        if self.h_kind == "notes" and meeting_id:
+            self.h_kind = "all"
         self.h_selected = meeting_id
         self.h_show_transcript = False
         self.history_render()
@@ -8564,9 +9941,32 @@ class Overlay:
         if d["participants"]:
             n = len(d["participants"])
             self._h_pill(f"{n} {'person' if n == 1 else 'people'}")
+        t.insert("end", "    ")
+        t.insert("end", "Delete\u2026", ("del_link", "mdel"))
+        self._h_bind_row(t, "mdel", lambda: self._h_ask_delete(meeting_id=d["id"]))
         t.insert("end", "\n")
         if d["participants"]:
             t.insert("end", ", ".join(d["participants"]) + "\n", "meta")
+        mnotes = [n for n in notes_for_meeting(d["id"], self._h_notes) if note_has_text(n)]
+        t.insert("end", "Your notes\n", "section")
+        for i, n in enumerate(mnotes):
+            tag = f"mnote{i}"
+            lines = [l for l in (n["text"] or "").splitlines() if l.strip()]
+            shown = lines[:8]
+            if n["title"].strip():
+                t.insert("end", n["title"].strip() + "\n", ("bullet", tag))
+            for line in shown:
+                t.insert("end", "\u2502 ", "note_bar")
+                t.insert("end", line + "\n", ("note_preview", tag))
+            more = f"Open note ({len(lines) - len(shown)} more lines) \u203a" if len(lines) > 8 \
+                else "Open note \u203a"
+            t.insert("end", more + "\n", ("link", "item", tag + "_open"))
+            self._h_bind_row(t, tag, lambda x=n["id"]: self.note_open(x))
+            self._h_bind_row(t, tag + "_open", lambda x=n["id"]: self.note_open(x))
+        if not mnotes:
+            t.insert("end", "\uff0b Add a note", ("link", "addnote"))
+            self._h_bind_row(t, "addnote", lambda m=d: self._h_new_note(meeting=m))
+            t.insert("end", "\n")
         if d["summary"]:
             t.insert("end", "Summary\n", "section")
             t.insert("end", d["summary"] + "\n")
@@ -8644,6 +10044,99 @@ class Overlay:
         self.history_render(reload=True)
         self.h_text.yview_moveto(top)
 
+    # -- deleting a recording, its notes or both ------------------------------------------
+    def _h_ask_delete(self, meeting_id=None, note_id=None):
+        """Inline choice at the top: delete the recording, the notes, or both."""
+        if note_id == "new" or (not meeting_id and not note_id):
+            self.h_note.load(None)          # never saved: nothing to delete
+            self.h_note_id = None
+            self.history_render()
+            return
+        self.h_note.flush()
+        note = read_note(note_id) if note_id else None
+        if note and not meeting_id and note["meeting_id"] and not note["meeting_deleted"]:
+            meeting_id = note["meeting_id"]
+        e = find_meeting(meeting_id) if meeting_id else None
+        notes = [n for n in notes_for_meeting(e["id"]) if note_has_text(n) or n["id"] == note_id] \
+            if e else ([note] if note else [])
+        ids = [n["id"] for n in notes]
+        title = (e["title"] if e else note_title(note)) if (e or note) else ""
+        live_now = bool(e) and meeting_is_live(e["id"])
+        options = []
+        if e and notes:
+            what = f"\u201c{title}\u201d has a recording and your notes. What should go?"
+            if not live_now:
+                options.append(("Delete recording", lambda: self._h_do_delete(e["id"], [])))
+            label = "Delete note" if len(ids) == 1 else f"Delete {len(ids)} notes"
+            options.append((label, lambda: self._h_do_delete(None, ids)))
+            if not live_now:
+                options.append(("Delete both", lambda: self._h_do_delete(e["id"], ids)))
+        elif e:
+            what = f"Delete the recording of \u201c{title}\u201d?"
+            if not live_now:
+                options.append(("Delete recording", lambda: self._h_do_delete(e["id"], [])))
+        else:
+            what = f"Delete the note \u201c{title}\u201d?"
+            options.append(("Delete note", lambda: self._h_do_delete(None, ids)))
+        sub = "Deleted files move to Documents/Sidenote/Deleted, so you can still get them back."
+        if live_now:
+            sub = "This meeting is still recording: end it to delete the recording. " + sub
+        elif e and notes:
+            sub = "A recording deleted alone keeps your notes (under Notes). " + sub
+        self._h_show_confirm(what, sub, options)
+
+    def _h_show_confirm(self, what, sub, options):
+        bar = self.h_confirm
+        for w in bar.winfo_children():
+            w.destroy()
+        self.h_main.update_idletasks()
+        wrap = max(px(220), self.h_main.winfo_width() - px(40))
+        tk.Label(bar, text=what, bg=SURFACE, fg=FG, font=(FONT, fs(10), "bold"), anchor="w",
+                 justify="left", wraplength=wrap).pack(fill="x")
+        tk.Label(bar, text=sub, bg=SURFACE, fg=MUTED, font=(FONT, fs(8)), anchor="w",
+                 justify="left", wraplength=wrap).pack(fill="x", pady=(px(4), px(10)))
+        row = tk.Frame(bar, bg=SURFACE)
+        row.pack(fill="x")
+        for label, command in options:
+            p = Pill(row, label, fg="#ffffff", bg=END_RED, parent_bg=SURFACE, size=9, height=28,
+                     command=command)
+            p.pack(side="left", padx=(0, px(6)))
+            p.bind("<Enter>", lambda e, b=p, t=label: b.set(t, "#ffffff", END_RED_HI))
+            p.bind("<Leave>", lambda e, b=p, t=label: b.set(t, "#ffffff", END_RED))
+        cancel = Pill(row, "Cancel", fg=FG, bg=SURFACE_HI, parent_bg=SURFACE, size=9, height=28,
+                      command=self._h_hide_confirm)
+        cancel.pack(side="left")
+        if not bar.winfo_ismapped():
+            bar.pack(fill="x", pady=(0, px(10)), before=self.h_paned)
+
+    def _h_hide_confirm(self):
+        self.h_confirm.pack_forget()
+
+    def _h_do_delete(self, meeting_id, note_ids):
+        self._h_hide_confirm()
+        if meeting_id:
+            err = delete_meeting(meeting_id)
+            if err:
+                self.toast(err)
+                return
+            if self.h_selected == meeting_id:
+                self.h_selected = None
+        for nid in note_ids:
+            delete_note(nid)
+            for ed in self._editors():
+                if ed.note_id == nid:
+                    ed.note_id, ed.note = None, None
+                    ed.load(None)
+            if self.h_note_id == nid:
+                self.h_note_id = None
+        if self.h_note_id and self.h_note_id != "new":
+            self.h_note.load(self.h_note_id, flush=False)   # a kept note: its meeting may be gone
+            self._h_note_context()
+        what = ("recording and notes" if meeting_id and note_ids else "recording" if meeting_id
+                else "note" if len(note_ids) == 1 else "notes")
+        self.history_render(reload=True)
+        self.toast(f"Deleted the {what} \u00b7 moved to Documents/Sidenote/Deleted", seconds=6)
+
     # -- asking Claude about past meetings ------------------------------------------------
     def history_ask(self):
         if self._h_offline:
@@ -8652,7 +10145,8 @@ class Overlay:
         if not text:
             return
         self.h_entry.delete(0, "end")
-        question_queue.put({"text": text, "scope": "history", "meeting_id": self.h_selected})
+        question_queue.put({"text": text, "scope": "history", "meeting_id": self.h_selected,
+                            "note_id": self.h_note_id if self.h_note_id != "new" else None})
         live.last_activity = time.time()
         self._h_chat.append(("you", text))
         self._h_waiting = True
@@ -8699,7 +10193,7 @@ class Overlay:
         offline = not self.claude_connected()
         if offline != self._start_offline_shown:
             if offline:
-                self.start_offline.pack(fill="x", pady=(px(16), 0))
+                self.start_offline.pack(fill="x", pady=(px(16), 0), before=self.up_frame)
             else:
                 self.start_offline.pack_forget()
             self._start_offline_shown = offline
@@ -8733,7 +10227,7 @@ class Overlay:
         if want != self._start_access_shown:
             self._start_access_shown = want
             if want:
-                self.start_access.pack(fill="x", pady=(14, 0))
+                self.start_access.pack(fill="x", pady=(14, 0), before=self.up_frame)
             else:
                 self.start_access.pack_forget()
 
@@ -8816,6 +10310,7 @@ class Overlay:
             while True:
                 kind, payload = ui_queue.get_nowait()
                 if kind == "close":
+                    self.flush_notes()
                     self.root.destroy()
                     return
                 if kind == "record":
@@ -8852,6 +10347,10 @@ class Overlay:
                     else:
                         self._set_answer(payload)      # a status message
                     self.root.deiconify()
+                if kind == "upcoming":
+                    self.render_upcoming(force=True)
+                if kind in ("note_fix", "note_fix_failed"):
+                    self._note_fix_ready(payload, ok=kind == "note_fix")
                 if kind == "recap" and transcript.ended_at:
                     self._set_answer(payload, label="Recap \u00b7 saved in the meeting file")
                     self.toast("Meeting saved", seconds=6)
@@ -8896,7 +10395,45 @@ class Overlay:
             self._update_name_bar()
         except Exception as e:
             log.info("Conversation view update failed: %s", e)
+        if time.time() - getattr(self, "_slow_tick", 0) > 1.0:
+            self._slow_tick = time.time()
+            try:
+                self._notes_tick()
+            except Exception as e:
+                log.info("Notes view update failed: %s", e)
         self.root.after(300, self.refresh)
+
+    def _notes_tick(self):
+        """Once a second: notes headers (Claude connected?), the Notes tab dot and,
+        on the ＋ tab, the upcoming meetings ('in 5 min')."""
+        for ed in self._editors():
+            ed._sync_head()
+        self._view_tab_style("notes")
+        if self.screen == "live" and live.mode != "record":
+            self.render_upcoming()
+
+    def _editors(self):
+        return [e for e in (getattr(self, "live_notes", None), getattr(self, "h_note", None)) if e]
+
+    def _note_fix_ready(self, note_id, ok=True):
+        """Claude's correction arrived: show the compare view where the note is open."""
+        self._fixing.discard(note_id)
+        shown = False
+        for ed in self._editors():
+            if ed.note_id == note_id:
+                ed.pending_fix = False
+                if ok:
+                    ed.note = read_note(note_id)
+                    ed.show_compare()
+                    shown = shown or bool(ed.frame.winfo_ismapped())
+                else:
+                    ed.cancel_fix()
+        if ok and not shown:
+            n = read_note(note_id)
+            self.toast(f"Claude's correction of \u201c{note_title(n)[:30]}\u201d is ready: open "
+                       "the note to compare" if n else "Claude's correction is ready", seconds=8)
+        if self.screen == "meetings":
+            self._h_render_list()
 
     # ---- lists: actions, questions, transcript ---------------------------------
     PANEL_ORDER = ("agenda", "context", "questions", "actions", "transcript")

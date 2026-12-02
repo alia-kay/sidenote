@@ -1,5 +1,5 @@
 SIDENOTE - TESTER GUIDE (Mac)
-Version 2026-12-02 v22
+Version 2026-12-02 v23
 
 Sidenote is a small window that sits next to your meeting. It reads the
 meeting captions and lets you ask Claude about the meeting while it happens.
@@ -7,7 +7,7 @@ Meeting notes are saved only on your Mac, in Documents/Sidenote.
 
 You need: a Mac with the latest macOS, Google Chrome, the Claude desktop app
 (signed in), an internet connection, and the file
-Sidenote-2026-12-02-v22.mcpb.
+Sidenote-2026-12-02-v23.mcpb.
 
 
 BEFORE YOU START
@@ -18,7 +18,7 @@ BEFORE YOU START
 
 INSTALL
 
-2. Double-click Sidenote-2026-12-02-v22.mcpb. Claude opens and shows the
+2. Double-click Sidenote-2026-12-02-v23.mcpb. Claude opens and shows the
    Sidenote extension. Click Install.
    (Or open Claude > Settings > Extensions and drag the file into the window.)
 
@@ -163,12 +163,27 @@ TRY IT IN A GOOGLE MEET CALL
      my open action items?". Then close the Sidenote window and ask the same
      in a normal Claude chat.
 
+8h. Notes and upcoming meetings (NEW IN v23):
+   - During a meeting, click "Notes" above the conversation (or press
+     Ctrl+Tab) and type a few notes with typos. Press Ctrl+Tab again to go
+     back to asking Claude.
+   - In Notes, click "Fix with Claude". After a few seconds both versions
+     appear: your changed words in red, Claude's in green. Click "Apply
+     Claude's version" (or "Keep mine").
+   - On the clock tab, the meeting should say "notes" on the left; open it
+     and check "Your notes". Try "+ Note" for a note on its own, and
+     "Delete..." on a meeting: you can delete the recording, the notes or
+     both (files go to Documents/Sidenote/Deleted).
+   - If your Claude has Google Calendar connected: the + tab lists today's
+     and tomorrow's meetings. Click "Join Meet" on one: the call opens and
+     Sidenote starts recording it with its title and people.
+
 
 CHECK THE VERSION
 
 9. In the Claude chat, ask:
        What's Sidenote's status?
-   The answer ends with "Version: 2026-12-02 v22". The Sidenote window title
+   The answer ends with "Version: 2026-12-02 v23". The Sidenote window title
    shows the same version.
 
 
