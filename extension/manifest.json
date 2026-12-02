@@ -58,7 +58,8 @@
     {"name": "list_notes", "description": "List the user's notes (taken during meetings or on their own)."},
     {"name": "get_note", "description": "Read one of the user's notes."},
     {"name": "save_note_correction", "description": "Save Claude's corrected version of a note, for the user to compare and approve."},
-    {"name": "set_upcoming_meetings", "description": "Show the user's next meetings (from their calendar) on Sidenote's Home screen."}
+    {"name": "set_upcoming_meetings", "description": "Show the user's next meetings (from their calendar) on Sidenote's Home screen."},
+    {"name": "set_note_titles", "description": "Give short titles to the user's untitled notes."}
   ],
   "compatibility": {
     "platforms": [

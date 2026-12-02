@@ -1,6 +1,6 @@
 # Sidenote
 
-Version: 2026-12-02 v23
+Version: 2026-12-02 v26
 
 ## Objective
 
@@ -42,25 +42,28 @@ How it works: Sidenote is a local MCP server for the Claude desktop app, on Wind
 - Status footer showing whether Claude is listening, which caption source is active, and how long the meeting has been running.
 - ⋯ menu: Meeting info, Hide/Show Live Captions, Open meetings folder, New meeting.
 
-## Notes (v23)
+## Notes (v23, v24, v25)
+- Note header (v25): date, meeting (or "standalone note") and ✦ Fix with Claude on one line. Delete note is in the top bar, right of the ⋯ menu.
+- Labels (v25): under a note's date line, its labels show as chips (click one to remove it) and "＋ Label" adds one: pick a label used on other notes, or "New label…" and type it (Enter adds, Esc cancels). In the Past meetings list, "Labels ▾" next to All · Meetings · Notes is a checkbox dropdown: tick one or more labels to show only notes with any of them (and meetings whose notes have them); "Show all" clears it. Note rows show their first label. list_notes and get_note include labels.
+- Note titles in lists (v24): a note taken during a meeting is called by the meeting's title. A standalone note uses the title you typed; without one, Claude names it from its content (NOTE TITLES task, set_note_titles, after 20 s without typing); until then it is "Untitled note 1", "Untitled note 2"... (oldest first). A title you type always wins over Claude's.
 
 - On the meeting screen, two views sit above the conversation: Ask Claude and Notes. Click one, or press Ctrl+Tab to switch (the focus goes to the text box of that view). Notes shows a dot when this meeting has notes.
 - Notes are saved as you type (0.7 s after you stop, and when you switch views, tabs or close the window). A note taken during a meeting belongs to that meeting. Ctrl+T adds the time ([16:42]).
-- Notes can also be written on their own: ＋ Note on the Past meetings tab. A past meeting without notes has "＋ Add a note".
-- Fix with Claude: Claude corrects spelling, grammar, punctuation and names (meeting participants and the vocabulary help) without adding, dropping or reordering anything. While it works, the note is read-only (with a cancel link). Then both versions show side by side (one above the other in a narrow window): your words that changed are struck in red, Claude's in green. Claude's side can still be edited. "Apply Claude's version" or "Keep mine"; after applying, "Undo correction" brings your version back.
+- Notes can also be written on their own: the orange ＋ New note button at the top of the Past meetings list. A past meeting without notes has "＋ Add a note".
+- Fix with Claude (v24): first spelling, grammar, punctuation and names (meeting participants and the vocabulary help), then wording: unclear sentences read clearly and bullet points or fragments become complete phrases (still one bullet each). Nothing is added, dropped or reordered. While it works, the note is read-only (with a cancel link). Then both versions show side by side (one above the other in a narrow window): your words that changed are struck in red, Claude's in green. Claude's side can still be edited. "Apply Claude's version" or "Keep mine"; after applying, "Undo correction" brings your version back.
 - Claude sees the notes: questions during a recording include the notes so far, the recap uses them (get_full_transcript), and get_meeting, list_notes and get_note read them from any chat.
-- Files: one Documents/Sidenote/Notes/<id>.note.json per note (id, title, text, created, updated, meeting_id, meeting_title, Claude's pending correction, the text before the last correction). A meeting with notes is saved even if nothing was captured.
+- Files (v25): one Documents/Sidenote/Notes/<title> - <date>.note.json per note, named after the note's title (the meeting's title for a meeting note, "Untitled note" until it has one), with (2), (3)... when names clash. The file is renamed when the title or the meeting's title changes; older <id>.note.json files are renamed the first time notes are read. Contents: id, title, text, labels, created, updated, meeting_id, meeting_title, Claude's pending correction, the text before the last correction. A meeting with notes is saved even if nothing was captured.
 
 ## Deleting
 
-- A meeting: "Delete…" next to its date. A note: "Delete…" in its header. A choice appears at the top: Delete recording, Delete note(s), Delete both (when both exist), Cancel.
+- A meeting or a note shown in Past meetings: the red Delete (Delete note) button in the top bar, right of the ⋯ menu (v25). A choice appears at the top: Delete recording, Delete note(s), Delete both (when both exist), Cancel.
 - Deleted files are moved to Documents/Sidenote/Deleted, never erased. A recording deleted alone keeps its notes, shown as notes of a deleted meeting. The meeting being recorded can't lose its recording until it ends.
 
 ## Upcoming meetings (v23)
 
-- The ＋ tab lists today's and tomorrow's meetings under Start meeting: time, title, "in 5 min", people. A meeting with a call link has a Join button (orange from 10 minutes before): it opens the call (Google Meet, Teams or Zoom link) in the browser and starts recording with the event's title and participants.
+- The ＋ tab lists the next 5 days' meetings under Start meeting (v24; up to 6, so at least the first 3 always show): time, title, "in 5 min", people. A meeting with a call link has a Join button (orange from 10 minutes before): it opens the call (Google Meet, Teams or Zoom link) in the browser and starts recording with the event's title and participants.
 - A Meet call that opens by itself (from Calendar, say) is matched to its event by the Meet code, so the meeting gets the event's title and people too.
-- Sidenote can't read the calendar itself: Claude does, with the calendar tool of the chat that opened Sidenote (Google Calendar, Outlook). When Sidenote isn't recording, wait_for_question returns a CALENDAR task at the start and every 30 minutes; Claude passes the events to set_upcoming_meetings. ↻ asks again. Without a calendar tool, the list says so and Sidenote asks again in the next chat that opens it. The last list is kept in Documents/Sidenote/.upcoming.json.
+- Sidenote can't read the calendar itself: Claude does, with the calendar tool of the chat that opened Sidenote (Google Calendar, Outlook). When Sidenote isn't recording, wait_for_question returns a CALENDAR task at the start and every 30 minutes; Claude passes the events to set_upcoming_meetings. ↻ asks again. Without a calendar tool, the list says "Connect Google Calendar to see your upcoming meetings." and Sidenote asks again in the next chat that opens it. The last list is kept in Documents/Sidenote/.upcoming.json.
 
 ## Asking Claude
 
@@ -113,7 +116,7 @@ How it works: Sidenote is a local MCP server for the Claude desktop app, on Wind
 ## Window: two tabs
 
 - Two icon tabs are always at the top: + (New meeting) and a clock (Past meetings). "open Sidenote" opens on +, where the user clicks Start meeting; captions are read only while recording, and recording goes on while the user looks at past meetings (+ shows a dot).
-- Past meetings and notes (v23): All · Meetings · Notes above the list. All shows meetings and standalone notes (✎); a meeting with notes says "✎ notes". Notes lists every note, each saying which meeting it came from. A note opens in the center with its title, its meeting (click to open it) and the editor; the meeting view shows its notes under "Your notes". The ask box asks about the selected note too.
+- Past meetings and notes (v23): All · Meetings · Notes above the list. All shows meetings (◉, v25) and standalone notes (✎); a meeting with notes says "✎ notes". Notes lists every note, each saying which meeting it came from. A note opens in the center with its title, its meeting (click to open it) and the editor; the meeting view shows its notes under "Your notes". The ask box asks about the selected note too.
 - Past meetings: a list by day on the left (All meetings on top) and the selected meeting in the center: summary, action items with checkboxes, decisions, open questions, transcript folded. "All meetings" shows every open action item and recent decisions. A rounded ask box asks Claude about the selected meeting or all meetings. The window widens for the list and narrows back on +.
 - Browsing and ticking work without Claude; when Claude isn't connected the window says so plainly with a one-click copy of "open Sidenote".
 - Claude answers past-meeting questions with list_meetings, find_items, get_meeting and search_transcripts, always naming the source meeting and date. It closes action items only on the user's explicit request (stored as closed by Claude, with the request as evidence, undoable).

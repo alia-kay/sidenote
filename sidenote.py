@@ -2065,6 +2065,7 @@ NOTE_SCHEMA = 1
 DELETED_DIR = os.path.join(SAVE_DIR, "Deleted")    # deleting moves files here
 NOTE_ID = re.compile(r"^n[0-9A-Za-z\-]{1,60}$")
 _notes_cache = {}            # path -> (mtime, size, note)
+_note_paths = {}             # note id -> its file (files are named after the note's title)
 
 
 def new_note_id(now=None):
@@ -2073,16 +2074,73 @@ def new_note_id(now=None):
 
 
 def _note_path(note_id):
+    """The file of an existing note, or None. The id is only looked up, never
+    turned into a path, so nothing from outside can name a file."""
     note_id = str(note_id or "").strip()
-    if not NOTE_ID.match(note_id):                  # never a path from outside
+    if not NOTE_ID.match(note_id):
         return None
-    return os.path.join(NOTES_DIR, note_id + NOTE_EXT)
+    with _history_lock:
+        p = _note_paths.get(note_id)
+        if p and os.path.exists(p):
+            return p
+        legacy = os.path.join(NOTES_DIR, note_id + NOTE_EXT)    # files from before v24
+        if os.path.exists(legacy):
+            return legacy
+        notes_all()                                 # rebuild the index
+        p = _note_paths.get(note_id)
+        return p if p and os.path.exists(p) else None
+
+
+def _note_file_name(n):
+    """'<title> - <date>', the title being what the note is called in lists
+    (its meeting's title for a meeting note, else its own or Claude's title)."""
+    t = ""
+    if n.get("meeting_id") and not n.get("meeting_deleted"):
+        t = n.get("meeting_title") or ""
+    t = (t or n.get("title") or n.get("ai_title") or n.get("meeting_title") or "").strip()
+    name = safe_filename(t) or "Untitled note"
+    day = (n.get("created") or "")[:10]
+    return f"{name} - {day}" if day else name
+
+
+def _note_target_path(n, current=None):
+    """Where a note's file should be: its name, with (2), (3)... if taken."""
+    base = _note_file_name(n)
+    path = os.path.join(NOTES_DIR, base + NOTE_EXT)
+    k = 2
+    while os.path.exists(path) and not (
+            current and os.path.normcase(path) == os.path.normcase(current)):
+        path = os.path.join(NOTES_DIR, f"{base} ({k}){NOTE_EXT}")
+        k += 1
+    return path
+
+
+def _note_name_ok(n, path):
+    """The file already has the right name (maybe with a (2))."""
+    stem = os.path.basename(path)[:-len(NOTE_EXT)]
+    base = _note_file_name(n)
+    return stem == base or re.fullmatch(re.escape(base) + r" \(\d+\)", stem) is not None
+
+
+def _rename_note_file(n, path):
+    """Give a note's file the right name. Returns the (new) path."""
+    if _note_name_ok(n, path):
+        return path
+    target = _note_target_path(n, path)
+    try:
+        os.replace(path, target)
+    except OSError as e:
+        log.info("Could not rename note file %s: %s", os.path.basename(path), e)
+        return path
+    _notes_cache.pop(path, None)
+    return target
 
 
 def migrate_note(data):
     defaults = {"id": "", "title": "", "text": "", "created": "", "updated": "",
                 "meeting_id": "", "meeting_title": "", "meeting_date": "",
-                "meeting_deleted": False, "ai_text": "", "ai_at": "", "previous_text": ""}
+                "meeting_deleted": False, "ai_text": "", "ai_at": "", "previous_text": "",
+                "ai_title": "", "labels": []}
     for key, value in defaults.items():
         if data.get(key) is None:
             data[key] = value
@@ -2094,20 +2152,31 @@ def notes_all():
     """Every note, newest first (by the time it was started)."""
     import glob, json
     with _history_lock:
-        notes = []
+        notes, paths = [], {}
         for path in glob.glob(os.path.join(NOTES_DIR, "*" + NOTE_EXT)):
             try:
                 st = os.stat(path)
                 hit = _notes_cache.get(path)
                 if hit and hit[0] == st.st_mtime and hit[1] == st.st_size:
-                    notes.append(dict(hit[2]))
+                    n = hit[2]
+                else:
+                    with open(path, encoding="utf-8") as f:
+                        n = migrate_note(json.load(f))
+                    _notes_cache[path] = (st.st_mtime, st.st_size, n)
+                if not NOTE_ID.match(str(n.get("id") or "")):
                     continue
-                with open(path, encoding="utf-8") as f:
-                    n = migrate_note(json.load(f))
-                _notes_cache[path] = (st.st_mtime, st.st_size, n)
+                if n["id"] in paths:                 # two files, one note: keep the newer
+                    other = paths[n["id"]]
+                    if os.stat(other).st_mtime >= st.st_mtime:
+                        continue
+                    notes = [x for x in notes if x["id"] != n["id"]]
+                path = _rename_note_file(n, path)    # older files were named by id
+                paths[n["id"]] = path
                 notes.append(dict(n))
             except Exception as e:
                 log.info("Skipped unreadable note %s: %s", os.path.basename(path), e)
+        _note_paths.clear()
+        _note_paths.update(paths)
         notes.sort(key=lambda n: n["created"], reverse=True)
         return notes
 
@@ -2127,14 +2196,24 @@ def read_note(note_id):
 
 def save_note(note, touch=True):
     """Write a note. touch: the user changed it (updated time)."""
-    path = _note_path(note.get("id"))
-    if not path:
+    if not NOTE_ID.match(str(note.get("id") or "")):
         raise ValueError("bad note id")
     if touch or not note.get("updated"):
         note["updated"] = datetime.datetime.now().isoformat(timespec="seconds")
+    _refresh_meeting_title(note)
     with _history_lock:
         os.makedirs(NOTES_DIR, exist_ok=True)
+        current = _note_path(note["id"])
+        path = current if current and _note_name_ok(note, current) else \
+            _note_target_path(note, current)
         _write_json(path, migrate_note(dict(note)))
+        if current and os.path.normcase(current) != os.path.normcase(path):
+            try:
+                os.remove(current)                   # renamed: the title changed
+            except OSError as e:
+                log.info("Could not remove old note file: %s", e)
+            _notes_cache.pop(current, None)
+        _note_paths[note["id"]] = path
     try:
         if note["meeting_id"] and note["meeting_id"] == transcript.meeting_id \
                 and note["text"].strip() and not transcript.has_notes:
@@ -2143,6 +2222,52 @@ def save_note(note, touch=True):
     except NameError:
         pass
     return note
+
+
+def _refresh_meeting_title(note):
+    """A meeting note keeps its meeting's current title (the file is named after it)."""
+    mid = note.get("meeting_id")
+    if not mid or note.get("meeting_deleted"):
+        return
+    try:
+        if mid == transcript.meeting_id:
+            title = transcript.display_title()
+        else:
+            e = find_meeting(mid)
+            title = e["title"] if e else ""
+    except Exception:
+        return
+    if title and title != note.get("meeting_title"):
+        note["meeting_title"] = title
+
+
+def sync_meeting_note_names(entries):
+    """After a meeting is renamed, its notes' files follow."""
+    titles = {e["id"]: e["title"] for e in entries}
+    for n in notes_all():
+        t = titles.get(n["meeting_id"])
+        if t and not n["meeting_deleted"] and t != n["meeting_title"]:
+            try:
+                save_note(n, touch=False)
+            except Exception as e:
+                log.info("Could not rename note %s: %s", n["id"], e)
+
+
+def note_labels(n):
+    return [l for l in (n.get("labels") or []) if isinstance(l, str) and l.strip()]
+
+
+def clean_label(text):
+    return re.sub(r"\s+", " ", str(text or "").replace("#", " ")).strip()[:40]
+
+
+def all_labels(notes=None):
+    """Every label used on a note, sorted (case-insensitive, first spelling kept)."""
+    seen = {}
+    for n in (notes if notes is not None else notes_all()):
+        for l in note_labels(n):
+            seen.setdefault(l.lower(), l)
+    return sorted(seen.values(), key=str.lower)
 
 
 def create_note(text="", meeting_id="", meeting_title="", meeting_date="", title=""):
@@ -2166,16 +2291,41 @@ def note_has_text(n):
 
 
 def note_title(n, meeting_title=""):
-    """What a note is called in lists: its own title, else its first line, else
-    'Notes · <meeting>'."""
+    """What a note is called in lists:
+    - a note taken during a meeting: the meeting's title;
+    - otherwise its own title, else the title Claude made from its content,
+      else 'Untitled note 1', 'Untitled note 2'... (oldest first)."""
+    if n.get("meeting_id") and not n.get("meeting_deleted"):
+        m = (meeting_title or n.get("meeting_title") or "").strip()
+        if m:
+            return m
     if (n.get("title") or "").strip():
         return n["title"].strip()
-    first = next((l.strip(" \t-*•#") for l in (n.get("text") or "").splitlines()
-                  if l.strip(" \t-*•#")), "")
-    if first:
-        return first if len(first) <= 60 else first[:59] + "…"
-    m = meeting_title or n.get("meeting_title") or ""
-    return f"Notes · {m}" if m else "Untitled note"
+    if (n.get("ai_title") or "").strip():
+        return n["ai_title"].strip()
+    if n.get("meeting_id"):
+        m = (meeting_title or n.get("meeting_title") or "").strip()
+        if m:
+            return m
+    return f"Untitled note {_untitled_number(n)}"
+
+
+def _note_is_untitled(n):
+    """A standalone note with text but no title of its own or from Claude."""
+    return (not n.get("meeting_id") and not (n.get("title") or "").strip()
+            and not (n.get("ai_title") or "").strip() and bool((n.get("text") or "").strip()))
+
+
+def _untitled_number(n):
+    try:
+        untitled = sorted((x for x in notes_all() if _note_is_untitled(x)),
+                          key=lambda x: x.get("created") or "")
+        for i, x in enumerate(untitled, 1):
+            if x["id"] == n.get("id"):
+                return i
+        return len(untitled) + 1
+    except Exception:
+        return 1
 
 
 def _to_deleted(path):
@@ -2198,6 +2348,7 @@ def delete_note(note_id):
     path = _note_path(note_id)
     with _history_lock:
         _notes_cache.pop(path, None)
+        _note_paths.pop(str(note_id or "").strip(), None)
         return _to_deleted(path)
 
 
@@ -2238,6 +2389,7 @@ def delete_meeting(meeting_id):
 # ---- upcoming meetings (from the user's calendar, through Claude) ----------------------
 UPCOMING_FILE = os.path.join(SAVE_DIR, ".upcoming.json")
 UPCOMING_REFRESH_SECONDS = 30 * 60
+UPCOMING_DAYS = 5               # the Home screen looks this many days ahead (today included)
 upcoming = {"events": [], "fetched_at": 0.0, "available": None, "asked_at": 0.0}
 
 
@@ -2266,8 +2418,8 @@ def load_upcoming():
         pass
 
 
-def upcoming_events(now=None, days=2):
-    """Events that haven't ended, from now until the end of tomorrow, by start time."""
+def upcoming_events(now=None, days=UPCOMING_DAYS):
+    """Events that haven't ended, from now until the end of the last day, by start time."""
     now = now or datetime.datetime.now()
     last = datetime.datetime.combine(now.date() + datetime.timedelta(days=days - 1),
                                      datetime.time(23, 59, 59))
@@ -3161,7 +3313,7 @@ class MeetCallWatcher:
         ui_queue.put(("toast", f"{app} call found: meeting started, turning on captions"))
 
 
-SIDENOTE_VERSION = "2026-12-02 v23"
+SIDENOTE_VERSION = "2026-12-02 v26"
 auto_cc_status = {"text": ""}     # shown by get_status, for troubleshooting
 
 
@@ -5454,7 +5606,8 @@ mcp = FastMCP(
         "meeting's notes, and questions asked during a recording include the notes taken so "
         "far. Use them as the user's own view of what mattered (e.g. in the recap). Never "
         "change a note: when wait_for_question returns NOTE FIX, save your corrected version "
-        "with save_note_correction and the user decides whether to apply it.\n\n"
+        "with save_note_correction and the user decides whether to apply it. When it returns "
+        "NOTE TITLES, name the untitled notes with set_note_titles.\n\n"
         "CALENDAR: when wait_for_question returns CALENDAR, read the user's next meetings "
         "with your calendar tool (if you have one) and pass them to set_upcoming_meetings; "
         "never create or change calendar events for this.\n\n"
@@ -5828,7 +5981,7 @@ def core_wait_for_question(timeout_seconds=WAIT_DEFAULT_SECONDS):
                 "that typing 'open Sidenote' starts the next meeting.")
     live.released = False
     if live.mode != "record" and question_queue.empty():
-        task = _recap_task() or _calendar_task()
+        task = _recap_task() or _note_title_task() or _calendar_task()
         if task:
             live.last_seen = time.time()
             return task
@@ -6575,7 +6728,8 @@ def core_list_notes(text="", meeting_id="", limit=30):
     for n in notes_all():
         if meeting_id and n["meeting_id"] != meeting_id:
             continue
-        if text and not _words_in(text, (note_title(n) + " " + n["text"]).lower()):
+        if text and not _words_in(text, (note_title(n) + " " + " ".join(note_labels(n)) + " "
+                                         + n["text"]).lower()):
             continue
         if not note_has_text(n):
             continue
@@ -6583,7 +6737,9 @@ def core_list_notes(text="", meeting_id="", limit=30):
         where = (f"note of the meeting “{m['title']}” ({_day_label(m)}, id {m['id']})" if m
                  else f"note of a deleted meeting “{n['meeting_title']}”" if n["meeting_id"]
                  else "standalone note")
-        rows.append(f"- {n['id']} | {n['created'][:16].replace('T', ' ')} | {note_title(n)} | {where}")
+        labels = note_labels(n)
+        tags = (" | labels: " + ", ".join(labels)) if labels else ""
+        rows.append(f"- {n['id']} | {n['created'][:16].replace('T', ' ')} | {note_title(n)} | {where}{tags}")
     if not rows:
         return "No notes match." if text or meeting_id else "No notes saved yet."
     return "\n".join([f"{len(rows)} note(s), newest first. get_note(note_id) reads one."]
@@ -6604,6 +6760,8 @@ def core_get_note(note_id):
         head.append(f"Taken during a meeting that was deleted (“{n['meeting_title']}”).")
     else:
         head.append("A standalone note (not tied to a meeting).")
+    if note_labels(n):
+        head.append("Labels: " + ", ".join(note_labels(n)))
     return "\n".join(head) + "\n\n" + ((n["text"] or "").strip() or "(empty)")
 
 
@@ -6635,17 +6793,76 @@ def _note_fix_task(q):
         people = ", ".join(transcript.people())
     extra = vocabulary_note()
     return ("NOTE FIX (the user clicked 'Fix with Claude' on one of their notes): correct the "
-            "note below. Fix spelling, typos, grammar, punctuation and capitals, and spell names "
-            "and terms right (the names below help). Keep the user's language, meaning, order, "
-            "line breaks, bullets, shorthand and tone; don't add, drop, reorder or summarize "
-            "anything, and don't add headings or comments. Leave a word as it is if you aren't "
-            "sure what was meant. Then call save_note_correction(note_id=\""
+            "note below in two steps. 1) Spelling: fix typos, spelling, grammar, punctuation "
+            "and capitals, and spell names and terms right (the names below help). 2) Wording: "
+            "make awkward or unclear sentences read clearly, and turn bullet points and short "
+            "fragments into complete phrases (keep each bullet as a bullet, one idea per "
+            "bullet, just written out as a full phrase). Keep the user's language, meaning, "
+            "facts, order and tone; don't add new information, don't drop anything, don't "
+            "summarize, and don't add headings or comments. If you aren't sure what a word or "
+            "fragment meant, leave it as it is. Then call save_note_correction(note_id=\""
             f"{n['id']}\", text=<the whole corrected note>). Don't call show_suggestion and "
             "don't write in the chat. Sidenote shows both versions to the user, who decides. "
             "Then call wait_for_question again.\n\n"
             + (f"--- PEOPLE IN THE MEETING ---\n{people}\n\n" if people else "")
             + (f"--- NAMES AND TERMS ---\n{extra}\n\n" if extra else "")
             + f"--- NOTE {n['id']} ---\n{n['text']}")
+
+
+NOTE_TITLE_QUIET_SECONDS = 20     # wait until the user stops typing before naming a note
+_title_asked = {}                 # note id -> text Claude was asked to name
+
+
+def _note_title_task():
+    """Ask Claude to name standalone notes the user left without a title."""
+    now = datetime.datetime.now()
+    todo = []
+    for n in notes_all():
+        if not _note_is_untitled(n) or _title_asked.get(n["id"]) == n["text"]:
+            continue
+        try:
+            changed = datetime.datetime.fromisoformat(n["updated"] or n["created"])
+        except ValueError:
+            changed = now
+        if (now - changed).total_seconds() < NOTE_TITLE_QUIET_SECONDS:
+            continue
+        todo.append(n)
+    if not todo:
+        return None
+    todo = todo[:10]
+    for n in todo:
+        _title_asked[n["id"]] = n["text"]
+    body = "\n\n".join(f"--- NOTE {n['id']} ---\n{(n['text'] or '').strip()[:1500]}"
+                        for n in todo)
+    return ("NOTE TITLES (no question from the user): these notes have no title. Give each "
+            "one a short title (2 to 6 words, in the note's language, no quotes, no final "
+            "period) that says what the note is about, from its content only. Then call "
+            "set_note_titles once with titles={note_id: title, ...}. Don't call "
+            "show_suggestion and don't write in the chat. Then call wait_for_question "
+            "again.\n\n" + body)
+
+
+def core_set_note_titles(titles=None):
+    import json
+    if isinstance(titles, str):
+        try:
+            titles = json.loads(titles) if titles.strip() else {}
+        except ValueError:
+            return "titles must be an object: {note_id: title}."
+    if not isinstance(titles, dict):
+        return "titles must be an object: {note_id: title}."
+    saved = 0
+    for note_id, title in titles.items():
+        n = read_note(str(note_id))
+        title = re.sub(r"\s+", " ", str(title or "")).strip().strip("\"\u201c\u201d").rstrip(".")
+        if n is None or not title or (n.get("title") or "").strip():
+            continue
+        n["ai_title"] = title[:80]
+        save_note(n, touch=False)
+        saved += 1
+    if saved:
+        ui_queue.put(("notes_changed", None))
+    return f"Saved {saved} title(s). Call wait_for_question again."
 
 
 def _events_from(events):
@@ -6708,7 +6925,7 @@ def _calendar_task(force=False):
             return None
     upcoming["asked_at"] = now
     local = datetime.datetime.now().astimezone()
-    end = datetime.datetime.combine(local.date() + datetime.timedelta(days=1),
+    end = datetime.datetime.combine(local.date() + datetime.timedelta(days=UPCOMING_DAYS - 1),
                                     datetime.time(23, 59)).astimezone()
     return ("CALENDAR (no question from the user): Sidenote's Home screen lists the user's "
             "upcoming meetings. If you have a calendar tool in this conversation (Google "
@@ -6757,6 +6974,7 @@ OPS = {
     "get_note": core_get_note,
     "save_note_correction": core_save_note_correction,
     "set_upcoming_meetings": core_set_upcoming_meetings,
+    "set_note_titles": core_set_note_titles,
 }
 
 
@@ -7180,6 +7398,13 @@ async def save_note_correction(note_id: str, text: str) -> str:
 
 
 @mcp.tool()
+async def set_note_titles(titles: dict[str, str] | None = None) -> str:
+    """Only after a NOTE TITLES task from wait_for_question: short titles for the
+    user's untitled notes, as {note_id: title}. A title the user typed is never changed."""
+    return await run("set_note_titles", titles=titles or {})
+
+
+@mcp.tool()
 async def set_upcoming_meetings(events: list[dict] | None = None, available: bool = True) -> str:
     """Only after a CALENDAR task from wait_for_question: the user's upcoming
     meetings for Sidenote's Home screen. events: [{"title", "start", "end" (ISO 8601
@@ -7468,7 +7693,7 @@ class NoteEditor:
     SAVE_MS = 700
 
     def __init__(self, parent, app, placeholder, show_title=False, on_saved=None,
-                 on_delete=None):
+                 on_delete=None, labels=False):
         self.app = app
         self.note_id, self.note = None, None
         self.make_note = None           # makes the note when the first word is typed
@@ -7491,29 +7716,34 @@ class NoteEditor:
             self.title_entry.bind("<FocusOut>", lambda e: self._title_show_ph())
             self.title_entry.bind("<Return>", lambda e: self.text.focus_set())
 
-        head = tk.Frame(self.frame, bg=BG)
-        head.pack(fill="x")
-        self.meta = tk.Label(head, text="", bg=BG, fg=FAINT, font=(FONT, fs(8)), anchor="w")
+        info = tk.Frame(self.frame, bg=BG)   # row 1: date, meeting link ... Undo · Fix with Claude
+        info.pack(fill="x")
+        head = info
+        self.labels_row = None                      # row 2: the note's labels, + Label
+        if labels:
+            self.labels_row = tk.Frame(self.frame, bg=BG)
+            self.labels_row.pack(fill="x", pady=(px(6), 0))
+            self._label_entry = None
+        status_row = tk.Frame(self.frame, bg=BG)    # row 3: 'Saved 20:35' at the far right
+        status_row.pack(fill="x")
+        self.meta = tk.Label(info, text="", bg=BG, fg=FAINT, font=(FONT, fs(8)), anchor="w")
         self.meta.pack(side="left")
-        self.link = tk.Label(head, text="", bg=BG, fg=ACCENT_HI, font=(FONT, fs(8)),
+        self.link = tk.Label(info, text="", bg=BG, fg=ACCENT_HI, font=(FONT, fs(8)),
                              cursor="hand2", anchor="w")
         self.link.pack(side="left", padx=(px(6), 0))
         self.link.bind("<Button-1>", lambda e: self._link_cmd and self._link_cmd())
         self._link_cmd = None
-        self.status = tk.Label(head, text="", bg=BG, fg=FAINT, font=(FONT, fs(8)), anchor="w")
-        self.status.pack(side="left", padx=(px(8), 0))
-        if on_delete:
-            self.delete_btn = tk.Label(head, text="Delete…", bg=BG, fg=FAINT, cursor="hand2",
-                                       font=(FONT, fs(9)))
-            self.delete_btn.pack(side="right", padx=(px(12), 0))
-            self.delete_btn.bind("<Button-1>", lambda e: self.on_delete(self.note_id))
-            app._hover(self.delete_btn, BG, BG, fg_on=FG, fg_off=FAINT)
+        self.status = tk.Label(status_row, text="", bg=BG, fg=FAINT, font=(FONT, fs(8)),
+                               anchor="e")
+        self.status.pack(side="right")
+        # Delete is in the top bar, right of ⋯ (on_delete is kept for callers)
         self.fix_btn = tk.Label(head, text="", bg=BG, fg=ACCENT_HI, cursor="hand2",
                                 font=(FONT, fs(9)))
         self.fix_btn.pack(side="right")
         self.fix_btn.bind("<Button-1>", self._fix_click)
-        Tooltip(self.fix_btn, "Claude corrects spelling, grammar and names. You compare "
-                              "both versions before anything changes.")
+        Tooltip(self.fix_btn, "Claude fixes spelling and wording, and turns short bullet "
+                              "points into complete phrases. You compare both versions "
+                              "before anything changes.")
         self.undo_btn = tk.Label(head, text="Undo correction", bg=BG, fg=FAINT, cursor="hand2",
                                  font=(FONT, fs(9)))
         self.undo_btn.bind("<Button-1>", lambda e: self.undo_fix())
@@ -7688,6 +7918,7 @@ class NoteEditor:
             self._loading = False
         self.pending_fix = bool(self.note_id) and self.note_id in self.app._fixing
         self.status.configure(text="")
+        self._render_labels()
         if n and n["ai_text"]:
             self.show_compare()
         else:
@@ -7749,6 +7980,129 @@ class NoteEditor:
         self._hide_ph()
         self.text.focus_set()
 
+    # -- labels ---------------------------------------------------------------------------
+    def _render_labels(self):
+        row = self.labels_row
+        if row is None:
+            return
+        for w in row.winfo_children():
+            w.destroy()
+        self._label_entry = None
+        for lab in note_labels(self.note or {}):
+            chip = Pill(row, f"# {lab}   \u2715", fg=ACCENT_HI, bg=SURFACE, parent_bg=BG,
+                        size=8, height=24, command=lambda l=lab: self.remove_label(l))
+            chip.pack(side="left", padx=(0, px(4)))
+            chip.bind("<Enter>", lambda e, c=chip, l=lab: c.set(f"# {l}   \u2715", FG, SURFACE_HI),
+                      add="+")
+            chip.bind("<Leave>", lambda e, c=chip, l=lab: c.set(f"# {l}   \u2715", ACCENT_HI, SURFACE),
+                      add="+")
+            Tooltip(chip, "Remove this label from the note")
+        add = tk.Label(row, text="\uff0b Label", bg=BG, fg=FAINT, font=(FONT, fs(8)),
+                       cursor="hand2", padx=px(4))
+        add.pack(side="left")
+        add.bind("<Button-1>", self._label_menu)
+        add.bind("<Enter>", lambda e: add.configure(fg=ACCENT_HI))
+        add.bind("<Leave>", lambda e: add.configure(fg=FAINT))
+        Tooltip(add, "Add a label to this note, to filter notes by label in the list")
+
+    def _label_menu(self, event=None):
+        """Labels used on other notes (one click adds one), then 'New label…'."""
+        have = {l.lower() for l in note_labels(self.note or {})}
+        others = [l for l in all_labels() if l.lower() not in have]
+        if not others:
+            self._new_label_entry()
+            return "break"
+        menu = tk.Menu(self.app.root, tearoff=0, bg=SURFACE, fg=FG, activebackground=ACCENT,
+                       activeforeground="#ffffff", bd=0, font=(FONT, fs(9)))
+        for l in others:
+            menu.add_command(label="# " + l, command=lambda x=l: self.add_label(x))
+        menu.add_separator()
+        menu.add_command(label="New label\u2026", command=self._new_label_entry)
+        x = event.x_root if event else self.app.root.winfo_pointerx()
+        y = event.y_root if event else self.app.root.winfo_pointery()
+        try:
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    def _new_label_entry(self):
+        """A small box in the labels row: type a label, Enter adds it, Esc cancels."""
+        row = self.labels_row
+        if row is None:
+            return
+        if self._label_entry is not None:
+            self._label_entry.focus_set()
+            return
+        e = tk.Entry(row, bg=SURFACE, fg=FG, insertbackground=FG, relief="flat", width=18,
+                     font=(FONT, fs(9)), borderwidth=0, highlightthickness=1,
+                     highlightbackground=LINE, highlightcolor=ACCENT)
+        e.pack(side="left", padx=(px(4), 0), ipady=px(2))
+        self._label_entry = e
+
+        def done(_ev=None, keep=True):
+            text = clean_label(e.get()) if keep else ""
+            self._label_entry = None
+            try:
+                e.destroy()
+            except Exception:
+                pass
+            if text:
+                self.add_label(text)
+            return "break"
+        e.bind("<Return>", done)
+        e.bind("<Escape>", lambda ev: done(ev, keep=False))
+        e.bind("<FocusOut>", done)
+        e.focus_set()
+
+    def _ensure_note(self):
+        """A label on a note not saved yet: save it now (empty is fine)."""
+        if self.note_id:
+            return True
+        if self.make_note is None:
+            return False
+        try:
+            self.note = self.make_note()
+        except Exception as e:
+            log.info("Could not create a note: %s", e)
+            self.app.toast("Could not save the note")
+            return False
+        self.note_id = self.note["id"]
+        return True
+
+    def _save_labels(self, labels):
+        self.flush()
+        if not self._ensure_note():
+            return
+        n = read_note(self.note_id)
+        if n is None:
+            return
+        n["labels"] = labels
+        try:
+            save_note(n, touch=False)
+        except OSError as e:
+            self.app.toast("Could not save the label: " + str(e)[:60])
+            return
+        self.note = n
+        self._render_labels()
+        if self.on_saved:
+            self.on_saved(n)
+
+    def add_label(self, label):
+        label = clean_label(label)
+        if not label:
+            return
+        known = {l.lower(): l for l in all_labels()}
+        label = known.get(label.lower(), label)      # one spelling per label
+        labels = note_labels(self.note or {})
+        if label.lower() in {l.lower() for l in labels}:
+            return
+        self._save_labels(labels + [label])
+
+    def remove_label(self, label):
+        labels = [l for l in note_labels(self.note or {}) if l.lower() != label.lower()]
+        self._save_labels(labels)
+
     # -- Fix with Claude ------------------------------------------------------------------
     def _sync_head(self):
         connected = self.app.claude_connected()
@@ -7765,7 +8119,7 @@ class NoteEditor:
         show_undo = bool(self.note and self.note.get("previous_text")) and not self.comparing \
             and not self.pending_fix
         if show_undo and not self.undo_btn.winfo_ismapped():
-            self.undo_btn.pack(side="right", padx=(0, px(12)), before=self.fix_btn)
+            self.undo_btn.pack(side="right", padx=(0, px(12)), after=self.fix_btn)
         elif not show_undo and self.undo_btn.winfo_ismapped():
             self.undo_btn.pack_forget()
         self.text.configure(state="disabled" if self.pending_fix else "normal")
@@ -9075,6 +9429,15 @@ class Overlay:
         self.menu_btn.pack(side="right")
         self.menu_btn.bind("<Button-1>", self.open_menu)
         self._hover(self.menu_btn, BG, SURFACE, fg_on=FG, fg_off=MUTED)
+        # Delete (the note or meeting shown in Past meetings), right of ⋯
+        self.del_btn = Pill(bar, "", fg=DEL_FG, bg=DEL_BG, parent_bg=BG, size=9, height=28,
+                            command=self._top_delete)
+        self.del_btn.bind("<Enter>", lambda e: self.del_btn.set(
+            self._del_label, "#ffffff", "#7a3434"), add="+")
+        self.del_btn.bind("<Leave>", lambda e: self.del_btn.set(
+            self._del_label, DEL_FG, DEL_BG), add="+")
+        self._del_label = ""
+        self._del_tip = Tooltip(self.del_btn, "Delete (you choose what goes)")
         # End meeting (dark red) while recording; New meeting after it ended
         self.top_btn = Pill(bar, "", fg="#ffffff", bg=END_RED, size=9, height=28,
                             command=self._top_btn_click)
@@ -9082,6 +9445,41 @@ class Overlay:
         self.top_btn.bind("<Leave>", lambda e: self._sync_top_btn(hover=False))
         self._top_state = None
         self.tab_bar = bar
+
+    def _top_delete_target(self):
+        """('note', id) or ('meeting', id) for what Past meetings shows, else None."""
+        if getattr(self, "screen", None) != "meetings":
+            return None
+        if self.h_note_id and self.h_note_id != "new":
+            return ("note", self.h_note_id)
+        if self.h_note_id is None and self.h_selected:
+            return ("meeting", self.h_selected)
+        return None
+
+    def _sync_del_btn(self):
+        target = self._top_delete_target() if hasattr(self, "h_note_id") else None
+        if target is None:
+            if self.del_btn.winfo_ismapped():
+                self.del_btn.pack_forget()
+            return
+        self._del_label = "Delete note" if target[0] == "note" else "Delete"
+        self.del_btn.set(self._del_label, DEL_FG, DEL_BG)
+        try:
+            self._del_tip.text = ("Delete this note" if target[0] == "note" else
+                                  "Delete this recording and/or its notes (you choose)")
+        except Exception:
+            pass
+        if not self.del_btn.winfo_ismapped():
+            self.del_btn.pack(side="right", padx=(px(6), 0), before=self.menu_btn)
+
+    def _top_delete(self):
+        target = self._top_delete_target()
+        if target is None:
+            return
+        if target[0] == "note":
+            self._h_ask_delete(note_id=target[1])
+        else:
+            self._h_ask_delete(meeting_id=target[1])
 
     def _top_btn_click(self):
         if live.mode == "record" and not transcript.ended_at:
@@ -9129,6 +9527,7 @@ class Overlay:
         live.last_activity = time.time()
         if name == "meetings":
             self.history_render(reload=True)
+        self._sync_del_btn()
         self.update_info()
 
     def _resize_for_tab(self, prev, name):
@@ -9209,7 +9608,7 @@ class Overlay:
         self._up_at = 0.0
 
     # ---- upcoming meetings on the ＋ tab -----------------------------------------------
-    UPCOMING_SHOWN = 6
+    UPCOMING_SHOWN = 6          # at least the first 3 always fit
 
     def refresh_calendar(self):
         if not self.claude_connected():
@@ -9233,21 +9632,20 @@ class Overlay:
         return ""
 
     def render_upcoming(self, force=False):
-        """Today's and tomorrow's meetings; 'Join' opens the call and starts recording."""
+        """The next 5 days' meetings; 'Join' opens the call and starts recording."""
         now = datetime.datetime.now()
         events = upcoming_events(now)[:self.UPCOMING_SHOWN]
         connected = self.claude_connected()
         if events:
             empty = ""
         elif upcoming["available"] is False:
-            empty = ("No calendar in this Claude chat. Connect Google Calendar in Claude to "
-                     "see your next meetings here.")
+            empty = "Connect Google Calendar to see your upcoming meetings."
         elif upcoming["fetched_at"] or upcoming["available"]:
-            empty = "No more meetings today or tomorrow."
+            empty = f"No meetings in the next {UPCOMING_DAYS} days."
         elif connected:
             empty = "Reading your calendar\u2026"
         else:
-            empty = "Connect Claude to see your next meetings here."
+            empty = "Connect Google Calendar to see your upcoming meetings."
         sig = (tuple((e.get("id"), e["title"], e["_start"], e.get("url"), self._when_label(e, now))
                      for e in events), empty)
         if sig == self._up_sig and not force:
@@ -9387,6 +9785,15 @@ class Overlay:
         side = tk.Frame(self.hist, bg=BG, width=px(240))
         side.pack(side="left", fill="y", padx=(px(10), 0), pady=(px(8), 0))
         side.pack_propagate(False)
+        # ＋ New note: an important action, so a full orange button on its own row
+        newrow = tk.Frame(side, bg=BG)
+        newrow.pack(fill="x", padx=(px(10), px(4)), pady=(px(2), px(8)))
+        new = Pill(newrow, "\uff0b  New note", fg="#ffffff", bg=ACCENT, parent_bg=BG, size=10,
+                   height=34, command=lambda: self._h_new_note())
+        new.pack(side="left")
+        new.bind("<Enter>", lambda e: new.set("\uff0b  New note", "#ffffff", ACCENT_HI))
+        new.bind("<Leave>", lambda e: new.set("\uff0b  New note", "#ffffff", ACCENT))
+        Tooltip(new, "A new note, not tied to a meeting")
         kinds = tk.Frame(side, bg=BG)
         kinds.pack(fill="x", padx=(px(10), px(4)), pady=(px(2), px(6)))
         self.h_kind_tabs = {}
@@ -9396,11 +9803,12 @@ class Overlay:
             lab.pack(side="left", padx=(0, px(2)))
             lab.bind("<Button-1>", lambda e, k=key: self._h_set_kind(k))
             self.h_kind_tabs[key] = lab
-        new = tk.Label(kinds, text="\uff0b Note", bg=BG, fg=ACCENT_HI, font=(FONT, fs(9)),
-                       cursor="hand2")
-        new.pack(side="right")
-        new.bind("<Button-1>", lambda e: self._h_new_note())
-        Tooltip(new, "A new note, not tied to a meeting")
+        self.h_labels = set()            # label filter (lowercase); empty: no filter
+        self.h_label_btn = tk.Label(kinds, text="Labels \u25be", bg=BG, fg=MUTED,
+                                    font=(FONT, fs(9)), cursor="hand2", padx=px(7), pady=px(2))
+        self.h_label_btn.pack(side="right")
+        self.h_label_btn.bind("<Button-1>", self._h_label_menu)
+        Tooltip(self.h_label_btn, "Show only notes (and meetings with notes) that have these labels")
         self.h_list = tk.Text(side, wrap="none", bg=BG, fg=FG, relief="flat", font=(FONT, fs(9)),
                               padx=px(4), pady=px(2), borderwidth=0, highlightthickness=0,
                               cursor="arrow")
@@ -9413,6 +9821,7 @@ class Overlay:
         L.tag_configure("row_meta", foreground=FAINT, font=(FONT, fs(8)), lmargin1=px(10),
                         spacing1=px(2), spacing3=px(7))
         L.tag_configure("note_icon", foreground=ACCENT_HI)
+        L.tag_configure("meeting_icon", foreground=MUTED)
         L.tag_configure("badge", foreground=ACCENT_HI, font=(FONT, fs(8)))
         L.tag_configure("hover", background=SURFACE)
         L.tag_configure("picked", background=SURFACE_HI)      # the meeting shown in the center
@@ -9448,6 +9857,7 @@ class Overlay:
                               highlightthickness=0, cursor="arrow", spacing1=px(3),
                               spacing2=px(3), spacing3=px(3))
         self.h_paned.add(self.h_text, stretch="always", minsize=px(120))
+        self.h_text.bind("<Configure>", self._h_fit_head, add="+")
         t = self.h_text
         t.tag_configure("big", font=(SERIF, fs(19)), foreground=FG, spacing3=px(10))
         t.tag_configure("meta", foreground=FAINT, font=(FONT, fs(8)))
@@ -9477,7 +9887,8 @@ class Overlay:
         # a note, in place of the meeting view
         self.h_note = NoteEditor(self.h_paned, self, placeholder="Write your note\u2026",
                                  show_title=True, on_saved=self._h_note_saved,
-                                 on_delete=lambda nid: self._h_ask_delete(note_id=nid))
+                                 on_delete=lambda nid: self._h_ask_delete(note_id=nid),
+                                 labels=True)
         self.h_kind = "all"              # the list shows: all, meetings or notes
         self.h_note_id = None            # note shown in the center ('new': not saved yet)
         self._h_notes = []
@@ -9507,6 +9918,7 @@ class Overlay:
         self.h_selected = None           # meeting id shown in the center (None = All meetings)
         self.h_range = "all"             # All meetings filter: all, day, 7, 30
         self.h_all_expanded = False      # show all action items, not just ten
+        self.h_show_done = False         # done action items: hidden under 'View done'
         self.h_show_transcript = False
         self._h_chat = []                # [(who, text)] who: you, claude, note
         self._h_waiting = False
@@ -9561,6 +9973,7 @@ class Overlay:
                 log.info("Past meetings not readable: %s", e)
                 self._h_entries = []
             try:
+                sync_meeting_note_names(self._h_entries)
                 self._h_notes = notes_all()
             except Exception as e:
                 log.info("Notes not readable: %s", e)
@@ -9586,6 +9999,7 @@ class Overlay:
             self.h_entry.delete(0, "end")
             self._h_placeholder(True)
         self._h_render_chat()
+        self._sync_del_btn()
 
     def _h_bind_row(self, widget, tag, command):
         widget.tag_bind(tag, "<Button-1>", lambda e: command())
@@ -9614,20 +10028,70 @@ class Overlay:
                 by_meeting.setdefault(n["meeting_id"], []).append(n)
         rows = []
         if self.h_kind in ("all", "meetings"):
-            rows += [("m", e["date"], e["start"], e) for e in self._h_entries]
+            rows += [("m", e["date"], e["start"], e) for e in self._h_entries
+                     if not self.h_labels or any(self._h_label_match(n)
+                                                 for n in by_meeting.get(e["id"], []))]
         if self.h_kind in ("all", "notes"):
             for n in self._h_notes:
                 attached = n["meeting_id"] in ids and not n["meeting_deleted"]
                 if self.h_kind == "all" and attached:
                     continue
-                if not note_has_text(n) and n["id"] != self.h_note_id:
+                if not note_has_text(n) and n["id"] != self.h_note_id and not note_labels(n):
+                    continue
+                if not self._h_label_match(n) and n["id"] != self.h_note_id:
                     continue
                 rows.append(("n", n["created"][:10], n["created"][11:16], n))
         rows.sort(key=lambda r: (r[1], r[2]), reverse=True)
         return rows, by_meeting
 
+    def _h_label_match(self, n):
+        """No label filter, or the note has one of the labels picked."""
+        return not self.h_labels or any(l.lower() in self.h_labels for l in note_labels(n))
+
+    def _h_label_menu(self, event=None):
+        """The label filter: a checkbox per label (pick several: any of them shows)."""
+        labels = all_labels(self._h_notes)
+        menu = tk.Menu(self.root, tearoff=0, bg=SURFACE, fg=FG, activebackground=ACCENT,
+                       activeforeground="#ffffff", selectcolor=FG, bd=0, font=(FONT, fs(9)))
+        if not labels:
+            menu.add_command(label="No labels yet: add one in a note (\uff0b Label)",
+                             state="disabled")
+        self._h_label_vars = []
+        for l in labels:
+            var = tk.BooleanVar(value=l.lower() in self.h_labels)
+            self._h_label_vars.append(var)
+            menu.add_checkbutton(label="# " + l, variable=var, onvalue=True, offvalue=False,
+                                 command=lambda x=l, v=var: self._h_toggle_label(x, v.get()))
+        if self.h_labels:
+            menu.add_separator()
+            menu.add_command(label="Show all (clear the filter)", command=self._h_clear_labels)
+        x = self.h_label_btn.winfo_rootx()
+        y = self.h_label_btn.winfo_rooty() + self.h_label_btn.winfo_height()
+        try:
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    def _h_toggle_label(self, label, on):
+        (self.h_labels.add if on else self.h_labels.discard)(label.lower())
+        self.history_render()
+        if on and self.root.winfo_exists():
+            # keep the dropdown handy for picking another label
+            self.root.after(50, self._h_label_menu)
+
+    def _h_clear_labels(self):
+        self.h_labels.clear()
+        self.history_render()
+
+    def _h_sync_label_btn(self):
+        n = len(self.h_labels)
+        self.h_label_btn.configure(text=f"Labels ({n}) \u25be" if n else "Labels \u25be",
+                                   bg=SURFACE_HI if n else BG, fg=FG if n else MUTED)
+
     def _h_render_list(self):
         L = self.h_list
+        self._h_sync_label_btn()
         top = L.yview()[0]
         for key, lab in self.h_kind_tabs.items():
             on = key == self.h_kind
@@ -9656,7 +10120,8 @@ class Overlay:
             day = start if g in ("Today", "Yesterday") else _day_label({"date": date}).rsplit(" ", 1)[0]
             if kind == "m":
                 tag = f"m{i}"
-                title = x["title"] if len(x["title"]) <= 30 else x["title"][:29] + "\u2026"
+                title = x["title"] if len(x["title"]) <= 27 else x["title"][:26] + "\u2026"
+                L.insert("end", "\u25c9  ", ("row_title", "meeting_icon", tag))
                 L.insert("end", title + "\n", ("row_title", tag))
                 L.insert("end", day, ("row_meta", tag))
                 if by_meeting.get(x["id"]):
@@ -9666,24 +10131,28 @@ class Overlay:
                 picked = x["id"] == self.h_selected and not self.h_note_id
             else:
                 tag = f"n{i}"
-                title = note_title(x)
+                title = note_title(x, titles.get(x["meeting_id"], ""))
                 title = title if len(title) <= 27 else title[:26] + "\u2026"
                 L.insert("end", "\u270e  ", ("row_title", "note_icon", tag))
                 L.insert("end", title + "\n", ("row_title", tag))
                 if x["meeting_id"] and not x["meeting_deleted"] and x["meeting_id"] in titles:
-                    src = titles[x["meeting_id"]]
-                    meta = "Note \u00b7 " + (src if len(src) <= 22 else src[:21] + "\u2026")
+                    meta = f"Meeting note \u00b7 {day}"
                 elif x["meeting_id"]:
                     meta = "Note \u00b7 meeting deleted"
                 else:
                     meta = f"Note \u00b7 {day}"
+                labels = note_labels(x)
+                if labels:
+                    meta += "  \u00b7  #" + labels[0] + (f" +{len(labels) - 1}" if len(labels) > 1 else "")
                 L.insert("end", meta + "\n", ("row_meta", tag))
                 self._h_bind_row(L, tag, lambda n=x["id"]: self.note_open(n))
                 picked = x["id"] == self.h_note_id
             if picked:
                 L.tag_add("picked", f"{tag}.first", f"{tag}.last")
-        if not rows and self.h_note_id != "new":
-            L.insert("end", "\nNo notes yet.\nStart one with \uff0b Note" if self.h_kind == "notes"
+        if not rows and self.h_note_id != "new" and self.h_labels:
+            L.insert("end", "\nNothing with these labels.", "row_meta")
+        elif not rows and self.h_note_id != "new":
+            L.insert("end", "\nNo notes yet.\nStart one with \uff0b New note" if self.h_kind == "notes"
                      else "\nNo meetings yet.\nStart one with \uff0b", "row_meta")
         L.configure(state="disabled")
         L.yview_moveto(top)
@@ -9783,12 +10252,13 @@ class Overlay:
         if first:
             self._h_note_context()
             self._h_placeholder(True)
+            self._sync_del_btn()
 
     def _h_render_notes_home(self):
         """Notes, with nothing picked: the most recent ones, to open."""
         self._h_clear()
         t = self.h_text
-        notes = [n for n in self._h_notes if note_has_text(n)]
+        notes = [n for n in self._h_notes if note_has_text(n) and self._h_label_match(n)]
         t.insert("end", "Notes\n", "big")
         t.insert("end", f"{len(notes)} note{'s' if len(notes) != 1 else ''} \u00b7 ", "meta")
         t.insert("end", "\uff0b New note", ("link", "newnote"))
@@ -9798,9 +10268,9 @@ class Overlay:
         for i, n in enumerate(notes[:20]):
             tag = f"nh{i}"
             src = titles.get(n["meeting_id"]) if not n["meeting_deleted"] else ""
-            t.insert("end", note_title(n) + "\n", ("dec_meeting", tag))
+            t.insert("end", note_title(n, src or "") + "\n", ("dec_meeting", tag))
             when = n["created"][:10]
-            t.insert("end", fmt_day_iso(when) + (f" \u00b7 {src}" if src else "") + "\n",
+            t.insert("end", fmt_day_iso(when) + (" \u00b7 meeting note" if src else "") + "\n",
                      ("meta", "dec_item"))
             body = [l for l in (n["text"] or "").splitlines() if l.strip()][:2]
             if body:
@@ -9825,6 +10295,31 @@ class Overlay:
         t = self.h_text
         t.configure(state="normal")
         t.delete("1.0", "end")
+
+    def _h_head_row(self, labels, on_delete):
+        """Pills (date, length, people). Delete is in the top bar, right of ⋯."""
+        row = tk.Frame(self.h_text, bg=BG)
+        for text in labels:
+            Pill(row, text, fg=MUTED, bg=SURFACE, parent_bg=BG, size=8).pack(
+                side="left", padx=(0, px(4)))
+        # Delete is in the top bar, right of ⋯
+        row.update_idletasks()
+        row.configure(height=row.winfo_reqheight())
+        row.pack_propagate(False)
+        self._h_pills.append(row)
+        self._h_head = row
+        self._h_fit_head()
+        self.h_text.window_create("end", window=row)
+
+    def _h_fit_head(self, _e=None):
+        row = getattr(self, "_h_head", None)
+        try:
+            if row is None or not row.winfo_exists():
+                return
+            w = self.h_text.winfo_width() - 2 * int(self.h_text.cget("padx")) - px(8)
+            row.configure(width=max(px(200), w))
+        except Exception:
+            pass
 
     def _h_pill(self, text):
         p = Pill(self.h_text, text, fg=MUTED, bg=SURFACE, parent_bg=BG, size=8)
@@ -9852,6 +10347,28 @@ class Overlay:
         t.insert("end", "\n", ("item",))
         self._h_bind_row(t, tag, lambda: self._h_set_action(
             meeting_id, a["id"], "open" if done else "done"))
+
+    def _h_done_section(self, done, render):
+        """Done action items stay out of the way: a 'View done' link under the open
+        ones shows them (struck through; click one to reopen it)."""
+        if not done:
+            return
+        t = self.h_text
+        label = "Hide done" if self.h_show_done else f"View done ({len(done)})"
+        t.insert("end", label + "\n", ("link", "viewdone", "item"))
+        self._h_bind_row(t, "viewdone", self._h_toggle_done)
+        if self.h_show_done:
+            for x in done:
+                render(x)
+
+    def _h_toggle_done(self):
+        self.h_show_done = not self.h_show_done
+        top = self.h_text.yview()[0]
+        if self.h_selected:
+            self._h_render_detail()
+        else:
+            self._h_render_all()
+        self.h_text.yview_moveto(top)
 
     ALL_RANGES = (("all", "All"), ("day", "Last day"), ("7", "Last 7 days"), ("30", "Last 30 days"))
     ALL_ITEMS_SHOWN = 10
@@ -9898,9 +10415,11 @@ class Overlay:
         t.insert("end", "Action items\n", "section")
         meta = f"{len(open_items)} open · {len(done_items)} done · {len(entries)} meetings"
         t.insert("end", meta + "\n", ("meta", "meta_line0"))
-        items = open_items + done_items
-        if not items:
+        items = open_items
+        if not open_items and not done_items:
             t.insert("end", "No action items in this period.\n", "faint")
+        elif not open_items:
+            t.insert("end", "No open action items.\n", "faint")
         shown = items if self.h_all_expanded else items[:self.ALL_ITEMS_SHOWN]
         for a, e in shown:
             self._h_action_row(a, e["id"], source=f"{e['title']}, {fmt_day_iso(e['date'])}")
@@ -9909,6 +10428,8 @@ class Overlay:
                      else f"Show {len(items) - self.ALL_ITEMS_SHOWN} more")
             t.insert("end", label + "\n", ("link", "more", "item"))
             self._h_bind_row(t, "more", self._h_toggle_more)
+        self._h_done_section(done_items, lambda x: self._h_action_row(
+            x[0], x[1]["id"], source=f"{x[1]['title']}, {fmt_day_iso(x[1]['date'])}"))
         decisions = [(x, e) for e in entries for x in e["decisions"]][:10]
         if decisions:
             t.insert("end", "Recent decisions\n", "section")
@@ -9935,15 +10456,13 @@ class Overlay:
             return
         t.insert("end", (d["title"] or "Untitled meeting") + "\n", "big")
         when = fmt_day_iso(d["date"]) + (f" · {d['start']}" if d["start"] else "")
-        self._h_pill(when)
+        labels = [when]
         if d["duration_min"]:
-            self._h_pill(f"{d['duration_min']} min")
+            labels.append(f"{d['duration_min']} min")
         if d["participants"]:
             n = len(d["participants"])
-            self._h_pill(f"{n} {'person' if n == 1 else 'people'}")
-        t.insert("end", "    ")
-        t.insert("end", "Delete\u2026", ("del_link", "mdel"))
-        self._h_bind_row(t, "mdel", lambda: self._h_ask_delete(meeting_id=d["id"]))
+            labels.append(f"{n} {'person' if n == 1 else 'people'}")
+        self._h_head_row(labels, lambda: self._h_ask_delete(meeting_id=d["id"]))
         t.insert("end", "\n")
         if d["participants"]:
             t.insert("end", ", ".join(d["participants"]) + "\n", "meta")
@@ -9971,10 +10490,13 @@ class Overlay:
             t.insert("end", "Summary\n", "section")
             t.insert("end", d["summary"] + "\n")
         t.insert("end", "Action items\n", "section")
-        if not d["action_items"]:
-            t.insert("end", "None\n", "faint")
-        for a in d["action_items"]:
+        open_a = [a for a in d["action_items"] if a.get("status") != "done"]
+        done_a = [a for a in d["action_items"] if a.get("status") == "done"]
+        if not open_a:
+            t.insert("end", ("All done\n" if done_a else "None\n"), "faint")
+        for a in open_a:
             self._h_action_row(a, d["id"])
+        self._h_done_section(done_a, lambda a: self._h_action_row(a, d["id"]))
         if d["decisions"]:
             t.insert("end", "Decisions\n", "section")
             for x in d["decisions"]:
@@ -10108,6 +10630,31 @@ class Overlay:
         cancel.pack(side="left")
         if not bar.winfo_ismapped():
             bar.pack(fill="x", pady=(0, px(10)), before=self.h_paned)
+        try:                                         # never leave text highlighted
+            self.h_text.tag_remove("sel", "1.0", "end")
+        except Exception:
+            pass
+        self._h_confirm_at = time.time()
+        if not getattr(self, "_h_outside_bound", False):
+            self.root.bind_all("<Button-1>", self._h_click_outside_confirm, add="+")
+            self._h_outside_bound = True
+
+    def _h_click_outside_confirm(self, event):
+        """A click anywhere outside the delete choices closes them (like Cancel)."""
+        bar = self.h_confirm
+        try:
+            if not bar.winfo_ismapped():
+                return
+        except Exception:
+            return
+        if time.time() - getattr(self, "_h_confirm_at", 0) < 0.25:
+            return                                   # the click that opened it
+        w = event.widget
+        while w is not None and not isinstance(w, str):
+            if w is bar:
+                return                               # inside: let the buttons work
+            w = getattr(w, "master", None)
+        self._h_hide_confirm()
 
     def _h_hide_confirm(self):
         self.h_confirm.pack_forget()
@@ -10319,7 +10866,7 @@ class Overlay:
                     self._h_waiting = False
                     self._h_chat.append(("claude", payload))
                     self._h_render_chat()
-                if kind == "history_changed" and self.screen == "meetings":
+                if kind in ("history_changed", "notes_changed") and self.screen == "meetings":
                     top = self.h_text.yview()[0]
                     self.history_render(reload=True)
                     self.h_text.yview_moveto(top)
